@@ -74,13 +74,17 @@ Info: red / 39
 
 - **set\_delimiters**
 
-    Change the template delimiters from the default `{` and `}` to a custom
-    open and close character.  Both arguments are required and must be exactly
-    one character each.  The two characters must be different.
+    Change the template delimiters from the default `{` and `}` to custom
+    open and close strings.  Both arguments are required, must be non-empty,
+    must be the same length, must contain no whitespace, and must be different
+    from each other.  Delimiters may be longer than one character:
 
     ```
     $s->set_delimiters('<', '>');
     print $s->parse_string('Hello <$name>');
+
+    $s->set_delimiters('{%', '%}');
+    print $s->parse_string('Hello {%$name%}');
     ```
 
     This is useful when template content contains curly braces (e.g., inline
@@ -174,8 +178,8 @@ $s->set_delimiters('<', '>');
 print $s->parse_string('Hello <$name>');
 ```
 
-Multi-character delimiters work too, which leaves `{` and `}` free for use
-in the template text itself:
+Multi-character delimiters work too, which leaves `{` and `}` free for
+use in the template text itself:
 
 ```
 $s->set_delimiters('{%', '%}');
