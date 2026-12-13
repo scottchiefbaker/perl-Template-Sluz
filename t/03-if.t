@@ -72,6 +72,7 @@ sluz_test($sluz, '{if $number > $x}YES{/if}'                , 'YES'  , 'If #52 -
 sluz_test($sluz, '{if $x == $x}YES{/if}'                    , 'YES'  , 'If #53 - Fast path var-vs-var equality');
 sluz_test($sluz, '{if $bogus_var}{elseif $cust.first}X{/if}', 'X'    , 'If #54 - Elseif with dotted variable');
 sluz_test($sluz, '{if $bogus}{elseif $subarr.one.0}Y{/if}'  , 'Y'    , 'If #55 - Elseif with multi-level dotted variable');
+sluz_test($sluz, '{if !$bogus_var}123{else}456{/if}'        , '123'  , 'If #56 - Negated missing var (eval fallback)');
 
 # Inline {if} blocks: the newline that ends their line is content and
 # must survive. Block-style blocks swallow it (their content already
