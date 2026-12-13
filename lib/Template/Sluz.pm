@@ -19,7 +19,7 @@ use strict;
 use warnings;
 use 5.016;
 
-use File::Basename qw(dirname basename);
+use File::Basename qw(dirname);
 use autouse 'Carp' => qw(croak);
 use Exporter qw(import);
 
@@ -40,6 +40,7 @@ my %OP_CODE = (
     'eq' => 0, 'ne' => 1,
     '==' => 2, '!=' => 3, '>' => 4, '<' => 5, '>=' => 6, '<=' => 7,
 );
+my @OP_STR = qw(eq ne == != > < >= <=);
 
 ################################################################################
 # Built-in Sluz functions that can be used in templates
@@ -75,17 +76,14 @@ sub new {
     my $class = shift;
     my %args  = @_;
     my $self  = {
-        version             => $VERSION,
         tpl_file            => undef,
         inc_tpl_file        => undef,
-        debug               => $args{debug}       // 0,
         auto_escape         => $args{auto_escape} // 0,
         tpl_vars            => {},
         parent_tpl          => undef,
         var_prefix          => 'sluz_pfx',
         perl_file           => undef,
         perl_file_dir       => undef,
-        fetch_called        => 0,
         char_pos            => -1,
         open_delim          => '{',
         close_delim         => '}',
@@ -94,10 +92,8 @@ sub new {
         _convert_cache      => {}, # Cached _convert_vars results (avoids re-running regex on repeated expressions)
         _blocks_cache       => {}, # Cached _get_blocks results (avoids re-tokenizing if payloads in loops)
         _if_rules_cache     => {}, # Cached parsed {if} rules (avoids re-parsing same if block in loops)
-        _if_payload_cache   => {}, # Cached {if} branch payloads (condition + payload, no shape)
-        _verified_sub_cache => {}, # Cached subs that succeeded once — skip eval/SIG overhead
         _mod_cache          => {}, # Cached resolved modifier coderefs keyed by func name
-        _micro_cache        => {}, # Cached _micro_optimize shape classification (skips regex on repeat calls)
+        _classify_cache     => {}, # Cached _classify shapes for converted expressions (skips regex on repeat calls)
         _src_shape_cache    => {}, # Cached foreach source expression shapes (avoids _peval per render)
         _mod_chain_cache    => {}, # Cached parsed modifier chains (crefs + literal params resolved once)
         _inline_cache       => {}, # Cached _get_inline_content results keyed by perl_file
@@ -112,25 +108,20 @@ sub new {
 sub assign {
     my $self = shift;
 
-    my $pfx = $self->{var_prefix};
-
     # Accept either a hashref: assign($hash_ref)
-    if (@_ == 1 && ref $_[0] eq 'HASH') {
-        my $h = shift;
-        @{$self->{tpl_vars}}{keys %$h} = values %$h;
-        foreach my $k (keys %$h) {
-            $self->{__S}{"${pfx}_$k"} = $h->{$k};
-        }
-
     # Or a key-value list: assign(name => 'Scott', age => 42)
+    my %h;
+    if (@_ == 1 && ref $_[0] eq 'HASH') {
+        %h = %{$_[0]};
     } elsif (@_ % 2 == 0) {
-        my %h = @_;
-        @{$self->{tpl_vars}}{keys %h} = values %h;
-        foreach my $k (keys %h) {
-            $self->{__S}{"${pfx}_$k"} = $h{$k};
-        }
+        %h = @_;
     } else {
         $self->_error_out("Invalid assign. Must be a key/value or hash", 18956);
+    }
+
+    @{$self->{tpl_vars}}{keys %h} = values %h;
+    foreach my $k (keys %h) {
+        $self->{__S}{"$self->{var_prefix}_$k"} = $h{$k};
     }
 }
 
@@ -160,7 +151,6 @@ sub fetch {
     my $blocks = $self->_get_blocks_ref($str);
     my $html   = $self->_process_blocks($blocks);
 
-    $self->{fetch_called} = 1;
     return $html;
 }
 
@@ -217,16 +207,7 @@ sub set_delimiters {
     $self->_precompute_tags();
 
     # Clear all caches since results are delimiter-dependent
-    $self->{_blocks_cache}       = {};
-    $self->{_if_rules_cache}     = {};
-    $self->{_if_payload_cache}   = {};
-    $self->{_convert_cache}      = {};
-    $self->{_sub_cache}          = {};
-    $self->{_verified_sub_cache} = {};
-    $self->{_mod_cache}          = {};
-    $self->{_src_shape_cache}    = {};
-    $self->{_mod_chain_cache}    = {};
-    $self->{_foreach_plans}      = {};
+    $self->{$_} = {} for grep { /_cache\z|_plans\z/ } keys %$self;
 
     return;
 }
@@ -307,20 +288,7 @@ sub noescape {
     return shift;
 }
 
-sub raw {
-    return shift;
-}
-
-# Apply auto-escaping if enabled, otherwise return value unchanged.
-# Ref types (ARRAY/HASH) pass through unescaped.
-sub _esc {
-    my ($self, $val) = @_;
-
-    if (!$self->{auto_escape}) { return $val }
-    if (ref $val)              { return $val }
-
-    return escape($val);
-}
+{ no warnings 'once'; *raw = \&noescape; }
 
 sub ltrim_one {
     my $self = shift;
@@ -436,19 +404,14 @@ sub _precompute_tags {
     $self->{_tag_literal_len}       = length($self->{_tag_literal});
     $self->{_tag_literal_close_len} = length($self->{_tag_literal_close});
 
-    # Precomputed quotemeta values (avoids per-call quotemeta in _get_blocks)
-    $self->{_od_qr} = quotemeta($o);
-    $self->{_cd_qr} = quotemeta($c);
-
     # Precompiled space-guard regex (avoids per-open-delimiter regex compile)
-    my $od_qr = $self->{_od_qr};
-    my $cd_qr = $self->{_cd_qr};
+    my $od_qr = quotemeta($o);
+    my $cd_qr = quotemeta($c);
     $self->{_space_guard_re} = qr/\s[$od_qr$cd_qr]\s/;
 
     # Precompiled variable regex: {$var} or {$var.dot.path} or {$var|modifiers...}.
     # A variable name is word chars and dots, optionally followed by a
     # modifier chain. Anything else (e.g. {$x - 3}) is an expression block.
-    $self->{_re_var_simple} = qr/^\Q$o\E\$(\w[\w.]*)\Q$c\E$/;
     $self->{_re_var_full}   = qr/^\Q$o\E\$(\w[\w.]*(?:\|.*)?)\Q$c\E$/;
 
     # Precompiled foreach regex
@@ -474,7 +437,6 @@ sub _precompute_tags {
     # Precomputed ord values for fast single-character delimiter checks
     $self->{_od_ord}      = ord($o);
     $self->{_cd_ord}      = ord($c);
-    $self->{_dollar_ord}  = ord('$');
 
     # Precompiled modifier-split regexes (avoids per-modifier-call recompile)
     $self->{_pipe_re}  = qr/\|(?![^"]*"(?:(?:[^"]*"){2})*[^"]*$)(?![^']*'(?:(?:[^']*'){2})*[^']*$)/;
@@ -900,77 +862,49 @@ sub _process_blocks {
     # type: -1=empty 0=text 1=simple_var 2=mod_var 3=if 4=foreach
     #        5=include 6=literal 7=expr 9=unknown (_process_block fallback)
 
-    if ($out) {
-        foreach my $x (@$blocks) {
-            my $type = $x->[2] // 9;
-            if ($type == 0) {
-                $$out .= $x->[0];
-            } elsif ($type == 1) {
-                my $val = $x->[4] ? $self->array_dive($x->[3], $self->{tpl_vars})
-                                  : $self->{tpl_vars}{$x->[3]};
-                if (ref $val eq 'ARRAY')   { $$out .= 'ARRAY' }
-                elsif (ref $val eq 'HASH') { $$out .= 'HASH' }
-                elsif (defined $val)       { $$out .= ($self->{auto_escape} ? escape($val) : $val) }
-            } elsif ($type == 2) {
-                $self->{char_pos} = $x->[1];
-                $$out .= $self->_variable_block($x->[3]);
-            } elsif ($type == 3) {
-                $self->{char_pos} = $x->[1];
-                $$out .= $self->_if_block($x->[0]);
-            } elsif ($type == 4) {
-                $self->{char_pos} = $x->[1];
-                $$out .= $self->_foreach_block($x->[3], $x->[4], $x->[5], $x->[6]);
-            } elsif ($type == 6) {
-                $$out .= $x->[3];
-            } elsif ($type == 5) {
-                $self->{char_pos} = $x->[1];
-                $$out .= $self->_include_block($x->[0]);
-            } elsif ($type == 7) {
-                $self->{char_pos} = $x->[1];
-                $$out .= $self->_expression_block($x->[0], $x->[3]);
-            } elsif ($type != -1) {
-                $$out .= $self->_process_block($x->[0], $x->[1]);
-            }
-        }
-        return;
-    }
+    my $html   = '';
+    my $target = $out // \$html;
 
-    my $html = '';
     foreach my $x (@$blocks) {
         my $type = $x->[2] // 9;
         if ($type == 0) {
-            $html .= $x->[0];
+            $$target .= $x->[0];
         } elsif ($type == 1) {
             my $val = $x->[4] ? $self->array_dive($x->[3], $self->{tpl_vars})
                               : $self->{tpl_vars}{$x->[3]};
-            if (ref $val eq 'ARRAY')   { $html .= 'ARRAY' }
-            elsif (ref $val eq 'HASH') { $html .= 'HASH' }
-            elsif (defined $val)       { $html .= ($self->{auto_escape} ? escape($val) : $val) }
+            if (ref $val eq 'ARRAY')   { $$target .= 'ARRAY' }
+            elsif (ref $val eq 'HASH') { $$target .= 'HASH' }
+            elsif (defined $val)       { $$target .= ($self->{auto_escape} ? escape($val) : $val) }
         } elsif ($type == 2) {
             $self->{char_pos} = $x->[1];
-            $html .= $self->_variable_block($x->[3]);
+            $$target .= $self->_variable_block($x->[3]);
         } elsif ($type == 3) {
             $self->{char_pos} = $x->[1];
-            $html .= $self->_if_block($x->[0]);
+            $$target .= $self->_if_block($x->[0]);
         } elsif ($type == 4) {
             $self->{char_pos} = $x->[1];
-            $html .= $self->_foreach_block($x->[3], $x->[4], $x->[5], $x->[6]);
+            $$target .= $self->_foreach_block($x->[3], $x->[4], $x->[5], $x->[6]);
         } elsif ($type == 6) {
-            $html .= $x->[3];
+            $$target .= $x->[3];
         } elsif ($type == 5) {
             $self->{char_pos} = $x->[1];
-            $html .= $self->_include_block($x->[0]);
+            $$target .= $self->_include_block($x->[0]);
         } elsif ($type == 7) {
             $self->{char_pos} = $x->[1];
-            $html .= $self->_expression_block($x->[0], $x->[3]);
+            $$target .= $self->_expression_block($x->[0], $x->[3]);
         } elsif ($type != -1) {
-            $html .= $self->_process_block($x->[0], $x->[1]);
+            $$target .= $self->_process_block($x->[0], $x->[1]);
         }
     }
 
-    return $html;
+    return $out ? undef : $html;
 }
 
+# Fallback for type-9 blocks that _get_blocks classification could not
+# classify. Classification already applies the identical dispatch tests
+# (variable/if/foreach/include/literal/expression), so reaching this sub
+# means they all failed: only the unclosed-tag check and the passthrough
+# fallthrough are reachable.
 sub _process_block {
     my $self     = shift;
     my $str      = shift // '';
@@ -978,48 +912,12 @@ sub _process_block {
 
     $self->{char_pos} = $char_pos;
 
-    my $od     = $self->{open_delim};
-    my $cd_ord = $self->{_cd_ord};
-
-    # 1. Variable block {$foo} or {$foo|modifier}
-    if (substr($str, 0, 2) eq "${od}\$" && $str =~ $self->{_re_var_full}) {
-        return $self->_variable_block($1);
-    }
-
-    # 2. If block {if ...}{/if}
-    if (substr($str, 0, $self->{_tag_if_len}) eq $self->{_tag_if}
-        && substr($str, -$self->{_tag_if_close_len}) eq $self->{_tag_if_close}) {
-        return $self->_if_block($str);
-    }
-
-    # 3. Foreach block {foreach ...}{/foreach}
-    if (substr($str, 0, $self->{_tag_foreach_len}) eq $self->{_tag_foreach} && $str =~ $self->{_re_foreach}) {
-        return $self->_foreach_block($1, $2, $3, $4);
-    }
-
-    # 4. Include block {include ...}
-    if (substr($str, 0, $self->{_tag_include_len}) eq $self->{_tag_include}) {
-        return $self->_include_block($str);
-    }
-
-    # 5. Literal block {literal}...{/literal}
-    if (substr($str, 0, $self->{_tag_literal_len}) eq $self->{_tag_literal} && $str =~ $self->{_re_literal}) {
-        return $1;
-    }
-
-    # 6. Expression / function block
-    if ($str =~ $self->{_re_expr}) {
-        return $self->_expression_block($str, $1);
-    }
-
-    # 7. Unclosed tag
-    if (ord(substr($str, -1)) != $cd_ord) {
+    if (ord(substr($str, -1)) != $self->{_cd_ord}) {
         my $tag_start = $self->{char_pos} - length($str);
         my ($line, $col, $file) = $self->_get_char_location($tag_start, $self->{tpl_file});
         $self->_error_out("Unclosed tag `$str` in `$file` on line #$line", 45821);
     }
 
-    # 8. Fallthrough
     return $str;
 }
 
@@ -1055,66 +953,44 @@ sub _variable_block {
         $self->{_mod_chain_cache}{$str} = $chain;
     }
 
-    if ($chain) {
-        my $tmp = $chain->{has_dot} ? $self->array_dive($chain->{key}, $self->{tpl_vars})
-                                    : $self->{tpl_vars}{$chain->{key}};
-        # "nothing" is undef or an empty string
-        my $is_nothing = (!defined $tmp || (!ref($tmp) && $tmp eq ''));
+    return '' if !$chain;
 
-        if ($chain->{is_default}) {
-            my $pre;
-            if ($is_nothing) {
-                $pre = $self->_eval_shape($chain->{default_shape});
-                $pre = '' unless defined $pre;
-            } else {
-                $pre = $tmp // '';
-            }
+    my $tmp = $chain->{has_dot} ? $self->array_dive($chain->{key}, $self->{tpl_vars})
+                                : $self->{tpl_vars}{$chain->{key}};
+    # "nothing" is undef or an empty string
+    my $is_nothing = (!defined $tmp || (!ref($tmp) && $tmp eq ''));
 
-            # Apply any modifiers that follow default: (e.g. |default:"x"|uc)
-            foreach my $step (@{$chain->{steps} // []}) {
-                my @params = ($pre);
-                foreach my $sh (@{$step->[1]}) {
-                    if ($sh->[0] == 3) { push @params, $sh->[1] }
-                    else               { push @params, $self->_eval_shape($sh) }
-                }
-                $pre = eval { $step->[0]->(@params) };
-                if ($@) {
-                    $self->_error_out("Exception: $@", 79134);
-                }
-            }
-
-            if ($self->{auto_escape} && !$chain->{seen_noescape} && !$chain->{seen_escape}) {
-                return escape($pre);
-            }
-            return $pre;
+    my $pre;
+    if ($chain->{is_default}) {
+        if ($is_nothing) {
+            $pre = $self->_eval_shape($chain->{default_shape});
+            $pre = '' unless defined $pre;
+        } else {
+            $pre = $tmp // '';
         }
-
-        if ($is_nothing) { return '' }
-
-        my $pre = $tmp;
-        foreach my $step (@{$chain->{steps}}) {
-            my @params = ($pre);
-            foreach my $sh (@{$step->[1]}) {
-                if ($sh->[0] == 3) { push @params, $sh->[1] }
-                else               { push @params, $self->_eval_shape($sh) }
-            }
-            $pre = eval { $step->[0]->(@params) };
-            if ($@) {
-                $self->_error_out("Exception: $@", 79134);
-            }
-        }
-
-        if ($self->{auto_escape} && !$chain->{seen_noescape} && !$chain->{seen_escape}) {
-            return escape($pre);
-        }
-        return $pre;
+    } elsif ($is_nothing) {
+        return '';
+    } else {
+        $pre = $tmp;
     }
 
-    my $ret = $self->array_dive($str, $self->{tpl_vars});
-    if (ref $ret eq 'ARRAY') { return 'ARRAY' }
-    if (ref $ret eq 'HASH')  { return 'HASH' }
-    if (defined $ret) { return ($self->{auto_escape} ? escape($ret) : $ret) }
-    return '';
+    # Apply modifiers that follow default: too (e.g. |default:"x"|uc)
+    foreach my $step (@{$chain->{steps} // []}) {
+        my @params = ($pre);
+        foreach my $sh (@{$step->[1]}) {
+            if ($sh->[0] == 3) { push @params, $sh->[1] }
+            else               { push @params, $self->_eval_shape($sh) }
+        }
+        $pre = eval { $step->[0]->(@params) };
+        if ($@) {
+            $self->_error_out("Exception: $@", 79134);
+        }
+    }
+
+    if ($self->{auto_escape} && !$chain->{seen_noescape} && !$chain->{seen_escape}) {
+        return escape($pre);
+    }
+    return $pre;
 }
 
 # Parse a "var|mod|mod:args" string into a cached chain:
@@ -1150,45 +1026,11 @@ sub _build_mod_chain {
             $chain->{is_default}    = 1;
             $chain->{default_shape} = $self->_shape_of($def_arg);
 
-            # Build steps for any modifiers that follow default:
+            # Build steps for any modifiers that follow default: (modifiers
+            # before default: are ignored, matching PHP).
             my @post = @parts[$def_idx + 1 .. $#parts];
-            # Also include modifiers before default? PHP ignores them; we preserve
-            # them as pre-steps only if they existed before default, but for
-            # parity we treat default as first and post-steps as chain after fallback.
-            # If there were pre-default modifiers, they are ignored (matching PHP).
-            my @steps;
-            my $seen_escape   = 0;
-            my $seen_noescape = 0;
-            foreach my $m_part (@post) {
-                next if !length $m_part;
-                my @x    = split /:/, $m_part, 2;
-                my $func = $x[0] // '';
-                if ($func eq 'escape')              { $seen_escape   = 1 }
-                if ($func eq 'noescape' || $func eq 'raw') { $seen_noescape = 1 }
-                my $param_str = $x[1] // '';
-                my @shapes;
-                if (length $param_str) {
-                    $self->_check_mod_params($func, $param_str);
-                    foreach my $p (split $self->{_comma_re}, $param_str) {
-                        push @shapes, $self->_shape_of($p);
-                    }
-                }
-                my $cref = $self->{_mod_cache}{$func};
-                if (!defined $cref) {
-                    no strict 'refs';
-                    if    (defined &{"main::$func"}) { $cref = \&{"main::$func"} }
-                    elsif (defined &{$func})         { $cref = \&{$func}         }
-                    elsif (defined &{"CORE::$func"}) { $cref = \&{"CORE::$func"} }
-                    else                             { $cref = 0                 }
-                    $self->{_mod_cache}{$func} = $cref;
-                }
-                if (!$cref) {
-                    my ($line, $col, $file) = $self->_get_char_location($self->{char_pos}, $self->{tpl_file});
-                    $self->_error_out("Unknown function call `$func` in `$file` on line #$line", 47204);
-                }
-                push @steps, [$cref, \@shapes];
-            }
-            $chain->{steps}         = \@steps;
+            my ($steps, $seen_escape, $seen_noescape) = $self->_build_mod_steps(\@post, 1);
+            $chain->{steps}         = $steps;
             $chain->{seen_escape}   = $seen_escape;
             $chain->{seen_noescape} = $seen_noescape;
             return $chain;
@@ -1204,15 +1046,32 @@ sub _build_mod_chain {
         return $chain;
     }
 
-    my @steps;
-    my $seen_escape   = 0;
-    my $seen_noescape = 0;
-
     # Split on | not inside double or single quotes (supports chained
     # modifiers like {$x|uc|substr:0,3}). Regex precompiled in
     # _precompute_tags to avoid per-call recompile cost.
-    my $pipe_re = $self->{_pipe_re};
-    foreach my $m_part (split $pipe_re, $mod) {
+    my ($steps, $seen_escape, $seen_noescape)
+        = $self->_build_mod_steps([split $self->{_pipe_re}, $mod], 0);
+
+    $chain->{steps}         = $steps;
+    $chain->{seen_escape}   = $seen_escape;
+    $chain->{seen_noescape} = $seen_noescape;
+    return $chain;
+}
+
+# Build modifier steps from pipe-split parts. Returns
+# (\@steps, $seen_escape, $seen_noescape). The default:-post path skips
+# empty parts; the normal path historically does not.
+sub _build_mod_steps {
+    my $self       = shift;
+    my $parts      = shift;
+    my $skip_empty = shift;
+
+    my $seen_escape   = 0;
+    my $seen_noescape = 0;
+    my @steps;
+
+    foreach my $m_part (@$parts) {
+        next if $skip_empty && !length $m_part;
         my @x    = split /:/, $m_part, 2;
         my $func = $x[0] // '';
 
@@ -1254,21 +1113,29 @@ sub _build_mod_chain {
         push @steps, [$cref, \@shapes];
     }
 
-    $chain->{steps}         = \@steps;
-    $chain->{seen_escape}   = $seen_escape;
-    $chain->{seen_noescape} = $seen_noescape;
-    return $chain;
+    return (\@steps, $seen_escape, $seen_noescape);
+}
+
+# Evaluate a converted condition expression, reporting eval failures
+# as #18933 against the original (unconverted) condition text.
+sub _peval_or_error {
+    my $self      = shift;
+    my $converted = shift;
+    my $cond      = shift;
+
+    my ($tmp, $err) = $self->_peval($converted);
+    if ($err) {
+        my ($line, $col, $file) = $self->_get_char_location($self->{char_pos}, $self->{tpl_file});
+        $self->_error_out("Unable to evaluate condition `$cond` in `$file` on line #$line", 18933);
+    }
+    return $tmp;
 }
 
 sub _if_block {
     my $self = shift;
     my $str  = shift;
 
-    my $rules = $self->{_if_rules_cache}{$str};
-    if (!$rules) {
-        $rules = $self->_build_if_rules($str);
-        $self->{_if_rules_cache}{$str} = $rules;
-    }
+    my $rules = $self->{_if_rules_cache}{$str} // $self->_build_if_rules($str);
 
     my $ret = '';
     my $tv  = $self->{tpl_vars};
@@ -1280,6 +1147,7 @@ sub _if_block {
 
         if ($kind == 2) {
             # Comparison against a literal: [2, $key, $opc, $right, $numeric]
+            # Inlined (not _cmp_apply) — this is a hot path.
             my ($key, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4];
             no warnings;
             my $left = $tv->{$key};
@@ -1303,12 +1171,7 @@ sub _if_block {
             } elsif (exists $tv->{$key}) {
                 $res = $neg ? 1 : undef;
             } else {
-                my ($tmp, $err) = $self->_peval($shape->[3]);
-                if ($err) {
-                    my ($line, $col, $file) = $self->_get_char_location($self->{char_pos}, $self->{tpl_file});
-                    $self->_error_out("Unable to evaluate condition `$rule->[0]` in `$file` on line #$line", 18933);
-                }
-                $res = $tmp;
+                $res = $self->_peval_or_error($shape->[3], $rule->[0]);
             }
         } elsif ($kind == 3) {
             $res = $shape->[1];
@@ -1331,20 +1194,10 @@ sub _if_block {
                     else           { $res = $left ne $right }
                 }
             } else {
-                my ($tmp, $err) = $self->_peval($shape->[6]);
-                if ($err) {
-                    my ($line, $col, $file) = $self->_get_char_location($self->{char_pos}, $self->{tpl_file});
-                    $self->_error_out("Unable to evaluate condition `$rule->[0]` in `$file` on line #$line", 18933);
-                }
-                $res = $tmp;
+                $res = $self->_peval_or_error($shape->[6], $rule->[0]);
             }
         } else {
-            my ($tmp, $err) = $self->_peval($shape->[1]);
-            if ($err) {
-                my ($line, $col, $file) = $self->_get_char_location($self->{char_pos}, $self->{tpl_file});
-                $self->_error_out("Unable to evaluate condition `$rule->[0]` in `$file` on line #$line", 18933);
-            }
-            $res = $tmp;
+            $res = $self->_peval_or_error($shape->[1], $rule->[0]);
         }
 
         if ($res) {
@@ -1370,38 +1223,41 @@ sub _if_block {
     return $ret;
 }
 
-# Parse an {if}/{elseif}/{else} block into its branches.  Each branch is
-# a [condition, payload] pair; the payload has a single leading newline
-# stripped, matching the way the branch is rendered.  The result is
-# cached per block string.
-sub _if_payloads {
+# Parse an {if}/{elseif}/{else} block into a list of rules. Each rule
+# is [condition, payload, shape]: the shape carries a pre-classified
+# form of the condition so renders never re-parse it, and the payload
+# has a single leading newline stripped, matching how it is rendered.
+# Cached per block string.
+sub _build_if_rules {
     my $self = shift;
     my $str  = shift;
 
-    my $cached = $self->{_if_payload_cache}{$str};
-    return $cached if $cached;
+    my $rules = $self->{_if_rules_cache}{$str};
+    return $rules if $rules;
 
-    my $od = $self->{open_delim};
-
+    my $od            = $self->{open_delim};
     my $isimple_start = length($od) + 1;
     my $else_check    = $od . 'else';
     my $is_simple     = index($str, $else_check, $isimple_start) < 0;
 
-    my @rules;
+    my @parsed;
     if ($is_simple) {
         $str =~ $self->{_re_if_simple};
         my $cond    = $1 // '';
-        my $payload = $2 // '';
-        $payload    = $self->ltrim_one($payload, "\n");
-
-        @rules = ([$cond, $payload]);
+        my $payload = $self->ltrim_one($2 // '', "\n");
+        @parsed = ([$cond, $payload]);
     } else {
         my @toks = $self->get_tokens($str);
-        @rules   = $self->_if_rules_from_tokens(\@toks);
+        @parsed  = $self->_if_rules_from_tokens(\@toks);
     }
 
-    $self->{_if_payload_cache}{$str} = \@rules;
-    return \@rules;
+    # Pre-resolve each condition's shape once so renders skip
+    # _convert_vars/_classify/_peval for simple conditions.
+    my @built = map { [ $_->[0], $_->[1], $self->_shape_of($_->[0]) ] } @parsed;
+
+    $rules = \@built;
+    $self->{_if_rules_cache}{$str} = $rules;
+    return $rules;
 }
 
 # True when an {if} block is written in "block style", i.e. every one of
@@ -1414,7 +1270,7 @@ sub _if_block_is_block_style {
     my $self = shift;
     my $str  = shift // '';
 
-    my $rules = eval { $self->_if_payloads($str) };
+    my $rules = eval { $self->_build_if_rules($str) };
     # An unparsable block is reported when it is rendered; keep the
     # historical behaviour here and let the error surface later.
     return 1 if !$rules;
@@ -1426,31 +1282,6 @@ sub _if_block_is_block_style {
     }
 
     return 1;
-}
-
-# Parse an {if}/{elseif}/{else} block into a list of rules.  Each rule
-# is [condition, payload, shape] and the shape carries a pre-classified
-# form of the condition so that renders never have to re-parse it.
-sub _build_if_rules {
-    my $self = shift;
-    my $str  = shift;
-
-    my $rules = $self->{_if_rules_cache}{$str};
-    if (!$rules) {
-        my $parsed = $self->_if_payloads($str);
-
-        my @rules;
-        # Pre-resolve each condition's shape once so renders skip
-        # _convert_vars/_micro_optimize/_peval for simple conditions.
-        foreach my $rule (@$parsed) {
-            push @rules, [$rule->[0], $rule->[1], $self->_shape_of($rule->[0])];
-        }
-
-        $rules = \@rules;
-        $self->{_if_rules_cache}{$str} = $rules;
-    }
-
-    return $rules;
 }
 
 sub _foreach_block {
@@ -1479,20 +1310,14 @@ sub _foreach_block {
     # sources skip _convert_vars/_peval entirely on every render.
     my $shape = $self->{_src_shape_cache}{$src_expr}
              // ($self->{_src_shape_cache}{$src_expr} = $self->_shape_of($src_expr));
-    my $src;
 
+    # Hot paths inlined; everything else delegates to _eval_shape.
+    my $src;
     my $skind = $shape->[0];
     if ($skind == 1) {
-        # Plain variable reference
         my ($neg, $key) = @{$shape}[1, 2];
         my $v = $tv->{$key};
-        if (defined $v) {
-            $src = $neg ? !$v : $v;
-        } elsif (exists $tv->{$key}) {
-            $src = $neg ? 1 : undef;
-        } else {
-            ($src) = $self->_peval($shape->[3]);
-        }
+        $src = defined $v ? ($neg ? !$v : $v) : $self->_eval_shape($shape);
     } elsif ($skind == 3) {
         $src = $shape->[1];
     } else {
@@ -1686,7 +1511,7 @@ sub _compile_foreach {
     my $okey   = $plan->{okey};
     my $oval   = $plan->{oval};
 
-    my $body = $self->_gen_body($plan, $blocks, 0);
+    my $body = $self->_gen_body($plan, $blocks);
 
     my $book = $self->_compile_foreach_bookkeeping($plan);
 
@@ -1738,7 +1563,7 @@ sub _compile_foreach {
 # evaluated without eval() are inlined as well, which removes a method
 # call, a rule lookup and a block dispatch from every iteration.
 sub _gen_body {
-    my ($self, $plan, $blocks, $depth) = @_;
+    my ($self, $plan, $blocks) = @_;
 
     my $okey = $plan->{okey};
     my $oval = $plan->{oval};
@@ -1768,7 +1593,7 @@ sub _gen_body {
             $code .= sprintf($VAL_TMPL, $expr) . "\n";
 
         } elsif ($t == 3) {
-            my $inline = $self->_gen_if_inline($plan, $b, $depth);
+            my $inline = $self->_gen_if_inline($plan, $b);
             if (defined $inline) {
                 $code .= $inline;
             } else {
@@ -1820,7 +1645,7 @@ sub _gen_body {
 # undef when the block cannot be inlined (in which case the caller falls
 # back to the regular _if_block() handler).
 sub _gen_if_inline {
-    my ($self, $plan, $b, $depth) = @_;
+    my ($self, $plan, $b) = @_;
 
     my $str = $b->[0];
 
@@ -1888,7 +1713,7 @@ sub _gen_if_inline {
             return undef if !$pblocks;
         }
 
-        my $pcode = $self->_gen_body($plan, $pblocks, $depth + 1);
+        my $pcode = $self->_gen_body($plan, $pblocks);
 
         push @r, {
             cond  => $cond,
@@ -1930,19 +1755,7 @@ sub _gen_if_inline {
 sub _gen_cmp {
     my ($self, $left, $opc, $right, $numeric) = @_;
 
-    if ($numeric) {
-        if    ($opc == 2) { return $left . ' == ' . $right }
-        elsif ($opc == 3) { return $left . ' != ' . $right }
-        elsif ($opc == 4) { return $left . ' > '  . $right }
-        elsif ($opc == 5) { return $left . ' < '  . $right }
-        elsif ($opc == 6) { return $left . ' >= ' . $right }
-        else              { return $left . ' <= ' . $right }
-    }
-
-    my $r = _perl_quote($right);
-    if ($opc == 0) { return $left . ' eq ' . $r }
-
-    return $left . ' ne ' . $r;
+    return $left . ' ' . $OP_STR[$opc] . ' ' . ($numeric ? $right : _perl_quote($right));
 }
 
 # Generate the per-iteration bookkeeping code for a compiled foreach:
@@ -2224,113 +2037,63 @@ sub _dot_to_bracket_cb {
     return $res;
 }
 
-sub _micro_optimize {
+# Classify a converted expression string into a shape tuple:
+#   [3, literal] | [1, $neg, $key, $conv] | [2, $key, $opc, $right, $numeric]
+#   | [0, $conv] (needs eval)
+# Shapes are cached per converted string; values are always looked up
+# live from tpl_vars by _eval_shape/_peval, so only the classification
+# regexes are skipped on repeat calls.
+sub _classify {
     my $self = shift;
-    my $str  = shift // '';
+    my $conv = shift // '';
 
-    # Check shape cache — avoids re-running all the classification regexes
-    # on repeat calls with the same expression string (e.g. a foreach/if
-    # condition re-evaluated on every loop iteration). Only the *shape*
-    # (literal vs. variable-reference, and which var) is cached; the
-    # actual value is still looked up live from tpl_vars each call.
-    my $cached = $self->{_micro_cache}{$str};
-    if ($cached) {
-        my $type = $cached->[0];
-        if ($type eq 'lit') { return $cached->[1] }
-        if ($type eq 'var') {
-            my (undef, $neg, $key) = @$cached;
-            if (exists $self->{tpl_vars}{$key}) {
-                return $neg ? !$self->{tpl_vars}{$key} : $self->{tpl_vars}{$key};
-            }
-            return undef;
-        }
-        if ($type eq 'cmp') {
-            return $self->_micro_compare($cached, $self->{tpl_vars}{$cached->[1]});
-        }
-        return undef; # type eq 'none'
-    }
+    my $cached = $self->{_classify_cache}{$conv};
+    return $cached if $cached;
 
-    if ($str =~ /^-?\d+(?:\.\d+)?$/) {
-        $self->{_micro_cache}{$str} = ['lit', $str];
-        return $str;
-    }
-
-    if (!length $str) {
-        $self->{_micro_cache}{$str} = ['none'];
-        return undef;
-    }
+    my $shape;
+    if ($conv =~ /^-?\d+(?:\.\d+)?$/) {
+        $shape = [3, $conv];
+    } elsif (!length $conv) {
+        $shape = [0, $conv];
 
     # Fast path for the common loop condition {$item eq "value"}. The
     # expression shape is stable across iterations; only the variable value
     # changes, so avoid invoking Perl eval for every item.
-    if ($str =~ /^\$__S->\{sluz_pfx_(\w+)\}\s*(==|!=|eq|ne|>=|<=|>|<)\s*(?:"([^"]*)"|'([^']*)'|(-?\d+(?:\.\d+)?))$/) {
+    } elsif ($conv =~ /^\$__S->\{sluz_pfx_(\w+)\}\s*(==|!=|eq|ne|>=|<=|>|<)\s*(?:"([^"]*)"|'([^']*)'|(-?\d+(?:\.\d+)?))$/) {
         my ($key, $op, $dquote, $squote, $number) = ($1, $2, $3, $4, $5);
         my $literal = defined $number ? $number
             : (defined $dquote ? $dquote : $squote);
         my $numeric = ($op ne 'eq' && $op ne 'ne');
-        my $entry = ['cmp', $key, $op, $literal, $numeric];
-        $self->{_micro_cache}{$str} = $entry;
-        return $self->_micro_compare($entry, $self->{tpl_vars}{$key});
-    }
-    my $first = ord($str);
-    my $last  = ord(substr($str, -1));
+        $shape = [2, $key, $OP_CODE{$op}, $literal, $numeric];
+    } else {
+        my $first = ord($conv);
+        my $last  = ord(substr($conv, -1));
 
-    if ($first == 39 && $last == 39) {
-        my $tmp = substr($str, 1, length($str) - 2);
-        if (index($tmp, "'") < 0) {
-            $self->{_micro_cache}{$str} = ['lit', $tmp];
-            return $tmp;
+        if ($first == 39 && $last == 39) {
+            my $tmp = substr($conv, 1, length($conv) - 2);
+            if (index($tmp, "'") < 0) {
+                $shape = [3, $tmp];
+            }
+        } elsif ($first == 34 && $last == 34) {
+            my $tmp = substr($conv, 1, length($conv) - 2);
+            if (index($tmp, '$') < 0 && index($tmp, '"') < 0) {
+                $shape = [3, $tmp];
+            }
+        }
+
+        if (!$shape) {
+            if ($conv =~ /^(!?)\$__S->\{sluz_pfx_(\w+)\}$/) {
+                $shape = [1, $1, $2, $conv];
+            } elsif ($conv =~ /^(!?)(\w+)$/) {
+                $shape = [1, $1, $2, $conv];
+            } else {
+                $shape = [0, $conv];
+            }
         }
     }
 
-    if ($first == 34 && $last == 34) {
-        my $tmp = substr($str, 1, length($str) - 2);
-        if (index($tmp, '$') < 0 && index($tmp, '"') < 0) {
-            $self->{_micro_cache}{$str} = ['lit', $tmp];
-            return $tmp;
-        }
-    }
-
-    if ($str =~ /^(!?)\$__S->\{sluz_pfx_(\w+)\}$/) {
-        my ($neg, $key) = ($1, $2);
-        $self->{_micro_cache}{$str} = ['var', $neg, $key];
-        if (exists $self->{tpl_vars}{$key}) {
-            return $neg ? !$self->{tpl_vars}{$key} : $self->{tpl_vars}{$key};
-        }
-        return undef;
-    }
-
-    if ($str =~ /^(!?)(\w+)$/) {
-        my ($neg, $key) = ($1, $2);
-        $self->{_micro_cache}{$str} = ['var', $neg, $key];
-        if (exists $self->{tpl_vars}{$key}) {
-            return $neg ? !$self->{tpl_vars}{$key} : $self->{tpl_vars}{$key};
-        }
-        return undef;
-    }
-
-    $self->{_micro_cache}{$str} = ['none'];
-    return undef;
-}
-
-sub _micro_compare {
-    my ($self, $entry, $left) = @_;
-    my ($op, $right, $numeric) = @$entry[2, 3, 4];
-
-    no warnings;
-    if ($numeric) {
-        if ($op eq '==') { return $left == $right }
-        if ($op eq '!=') { return $left != $right }
-        if ($op eq '>=') { return $left >= $right }
-        if ($op eq '<=') { return $left <= $right }
-        if ($op eq '>')  { return $left >  $right }
-
-        return $left < $right;
-    }
-
-    if ($op eq 'eq') { return $left eq $right }
-
-    return $left ne $right;
+    $self->{_classify_cache}{$conv} = $shape;
+    return $shape;
 }
 
 # Modifier params must be quoted, numeric, or variable references.
@@ -2378,24 +2141,11 @@ sub _shape_of {
         return [4, $root, $sub, $OP_CODE{$op}, $literal, $numeric, $conv];
     }
 
-    $self->_micro_optimize($conv); # populate _micro_cache with the shape
-    my $e = $self->{_micro_cache}{$conv};
-    if ($e) {
-        my $t = $e->[0];
-
-        if ($t eq 'lit') { return [3, $e->[1]]                                }
-        if ($t eq 'var') { return [1, $e->[1], $e->[2], $conv]               }
-        if ($t eq 'cmp') {
-            my ($key, $op, $literal, $numeric) = @{$e}[1, 2, 3, 4];
-            return [2, $key, $OP_CODE{$op}, $literal, $numeric];
-        }
-    }
-
-    return [0, $conv];
+    return $self->_classify($conv);
 }
 
 # Evaluate a shape tuple against the live tpl_vars. Mirrors the
-# _micro_optimize/_peval semantics exactly.
+# _classify/_peval semantics exactly.
 sub _eval_shape {
     my $self  = shift;
     my $shape = shift;
@@ -2468,31 +2218,51 @@ sub _peval {
         $str =~ s/===/==/g;
     }
 
-    my $opt = $self->_micro_optimize($str);
-    if (defined $opt) { return ($opt, 0) }
+    # Fast path: literals, plain variable references and comparisons
+    # against a literal resolve without eval. A missing variable (or an
+    # existing-but-undef unnegated one) falls through to eval below,
+    # preserving the historical semantics (e.g. !$missing_var is true).
+    my $shape = $self->_classify($str);
+    my $kind  = $shape->[0];
+    if ($kind == 3) {
+        return ($shape->[1], 0);
+    } elsif ($kind == 2) {
+        my ($key, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4];
+        return ($self->_cmp_apply($opc, $self->{tpl_vars}{$key}, $right, $numeric), 0);
+    } elsif ($kind == 1) {
+        my ($neg, $key) = @{$shape}[1, 2];
+        if (exists $self->{tpl_vars}{$key}) {
+            my $v = $self->{tpl_vars}{$key};
+            if (defined $v) {
+                return ($neg ? !$v : $v, 0);
+            } elsif ($neg) {
+                return (1, 0);
+            }
+        }
+    }
 
     # Use the persistent $__S hash (maintained by assign/foreach) instead
     # of rebuilding it from tpl_vars on every call
     my $__S = $self->{__S};
 
-    # Check verified sub cache — subs that have succeeded at least once.
-    # Skip eval/local $SIG overhead (the biggest per-call cost in loops).
-    # no warnings in the compiled sub suppresses uninitialized-value warnings.
-    my $vsub = $self->{_verified_sub_cache}{$str};
-    if ($vsub) {
-        return ($vsub->($__S), 0);
+    # One cache for compiled subs: entry is [$sub, $verified]. A sub
+    # that has succeeded once is "verified" and skips eval/local $SIG
+    # overhead (the biggest per-call cost in loops); no warnings in the
+    # compiled sub suppresses uninitialized-value warnings.
+    my $entry = $self->{_sub_cache}{$str};
+    if (!$entry || !defined $entry->[0]) {
+        # Compile in main:: first (where user functions live), then Template::Sluz
+        my $built = eval "package main; no warnings; sub { my \$__S = \$_[0]; return ($str); }";
+        if ($@) {
+            $built = eval "no warnings; sub { my \$__S = \$_[0]; return ($str); }";
+        }
+        $entry = [$built, 0];
+        $self->{_sub_cache}{$str} = $entry;
     }
 
-    # Check compiled sub cache — avoids re-parsing the same expression
-    my $sub = $self->{_sub_cache}{$str};
-    if (!defined $sub) {
-        # Compile in main:: first (where user functions live), then Template::Sluz
-        $sub = eval "package main; no warnings; sub { my \$__S = \$_[0]; return ($str); }";
-        if ($@) {
-            $sub = eval "no warnings; sub { my \$__S = \$_[0]; return ($str); }";
-        }
-        # Cache the result (even undef) so we don't recompile failures
-        $self->{_sub_cache}{$str} = $sub;
+    my ($sub, $verified) = @$entry;
+    if ($verified) {
+        return ($sub->($__S), 0);
     }
 
     my $ret;
@@ -2500,12 +2270,10 @@ sub _peval {
         local $SIG{__WARN__} = sub {};
         $ret = eval { $sub->($__S) };
         unless ($@) {
-            # Promote to verified cache — skip eval/SIG on future calls
-            $self->{_verified_sub_cache}{$str} = $sub;
-            delete $self->{_sub_cache}{$str};
+            $entry->[1] = 1;
             return ($ret, 0);
         }
-        # Cached sub failed (e.g. function not in main::) — evict and fall through
+        # Compiled sub failed (e.g. function not in main::) — evict and fall through
         delete $self->{_sub_cache}{$str};
     }
 
@@ -2596,46 +2364,40 @@ sub _if_rules_from_tokens {
     my $toks = shift;
     my $num  = scalar @$toks;
     my $nested = 0;
-    my @tmp;
 
-    my $tif_tag = $self->{_tag_if};
-    my $tifc_tag = $self->{_tag_if_close};
+    my $tifc_tag   = $self->{_tag_if_close};
     my $tif_prefix = $self->{open_delim} . 'if';
+
+    # Single pass: a boundary token is an {if}/{elseif}/{else} at nesting
+    # depth 1 (the last token is always a boundary). Boundaries delimit
+    # the branch payloads; each boundary except the last also supplies
+    # the condition for the payload that follows it.
+    my $str    = '';
+    my @conds;
+    my @payloads;
+    my $first  = 1;
 
     foreach my $i (0 .. $num - 1) {
         my $item = $toks->[$i];
         if (index($item, $tif_prefix) == 0) { $nested++ }
         if ($item eq $tifc_tag) { $nested-- }
 
-        my $yes = 0;
+        my $test = '';
+        my $boundary = 0;
         if ($nested == 1) {
-            $yes = $self->is_if_token($item) || 0;
-            $yes = 0 if $item eq $tifc_tag;
+            $test     = $self->is_if_token($item);
+            $boundary = $test || 0;
+            $boundary = 0 if $item eq $tifc_tag;
         }
-        $tmp[$i] = $yes;
-    }
+        $boundary = 1 if $i == $num - 1;
 
-    $tmp[$num - 1] = 1;
-
-    my @conds;
-    foreach my $i (0 .. $num - 1) {
-        if ($tmp[$i]) {
-            my $test = $self->is_if_token($toks->[$i]);
-            if ($i != $num - 1) { push @conds, $test }
-        }
-    }
-
-    my $str    = '';
-    my @payloads;
-    my $first  = 1;
-
-    foreach my $i (0 .. $num - 1) {
-        if ($tmp[$i]) {
+        if ($boundary) {
+            push @conds, $test if $i != $num - 1;
             if (!$first) { push @payloads, $str }
             $first = 0;
             $str   = '';
         } else {
-            $str .= $toks->[$i];
+            $str .= $item;
         }
     }
 
