@@ -165,12 +165,22 @@ Info: red / 39
 ### Alternate Delimiters
 
 By default the template engine uses `{` and `}` as delimiters.  You can
-change them to any single open and close character using `set_delimiters`:
+change them to any open and close strings of equal length (with no
+whitespace) using `set_delimiters`:
 
 ```
 $s->set_delimiters('<', '>');
 
 print $s->parse_string('Hello <$name>');
+```
+
+Multi-character delimiters work too, which leaves `{` and `}` free for use
+in the template text itself:
+
+```
+$s->set_delimiters('{%', '%}');
+
+print $s->parse_string('Hello {%$name%}');
 ```
 
 All template syntax works the same way with alternate delimiters:

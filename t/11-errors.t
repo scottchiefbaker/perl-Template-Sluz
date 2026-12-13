@@ -12,7 +12,7 @@ require "$FindBin::Bin/test_setup.pl";
 # Codes already exercised elsewhere: #18956, #45821, #73467, #18933
 # -------------------------------------------------------------------
 
-# set_delimiters validation (errors #51234 / #51235 / #51236)
+# set_delimiters validation (errors #51234 / #51236 / #51237)
 {
     my $s = Template::Sluz->new();
     eval { $s->set_delimiters() };
@@ -21,11 +21,23 @@ require "$FindBin::Bin/test_setup.pl";
     eval { $s->set_delimiters('<') };
     like($@, qr/#51234/, 'Err #51234 - set_delimiters single arg');
 
+    eval { $s->set_delimiters('', '>') };
+    like($@, qr/#51237/, 'Err #51237 - empty open delimiter');
+
     eval { $s->set_delimiters('<<', '>') };
-    like($@, qr/#51235/, 'Err #51235 - delimiter longer than one char');
+    like($@, qr/#51237/, 'Err #51237 - delimiters of unequal length');
+
+    eval { $s->set_delimiters('{%', '}') };
+    like($@, qr/#51237/, 'Err #51237 - multi-char open with single-char close');
+
+    eval { $s->set_delimiters('{%', '% ') };
+    like($@, qr/#51237/, 'Err #51237 - delimiter containing whitespace');
 
     eval { $s->set_delimiters('<', '<') };
     like($@, qr/#51236/, 'Err #51236 - open/close delimiters identical');
+
+    eval { $s->set_delimiters('{%', '{%') };
+    like($@, qr/#51236/, 'Err #51236 - multi-char delimiters identical');
 }
 
 # #86801 - empty template file name to fetch()

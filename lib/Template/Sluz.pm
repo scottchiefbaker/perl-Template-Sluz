@@ -193,12 +193,16 @@ sub set_delimiters {
         $self->_error_out("set_delimiters requires both open and close delimiter arguments", 51234);
     }
 
-    if (length($open) != 1 || length($close) != 1) {
-        $self->_error_out("Delimiters must be single characters", 51235);
+    if (!length($open) || !length($close)) {
+        $self->_error_out("Delimiters must be non-empty strings", 51237);
     }
 
     if ($open eq $close) {
-        $self->_error_out("Open and close delimiters must be different characters", 51236);
+        $self->_error_out("Open and close delimiters must be different strings", 51236);
+    }
+
+    if (length($open) != length($close) || $open =~ /\s/ || $close =~ /\s/) {
+        $self->_error_out("Delimiters must be the same length and contain no whitespace", 51237);
     }
 
     $self->{open_delim}  = $open;
@@ -326,7 +330,7 @@ sub find_ending_tag {
         $pos = index($haystack, $close_tag, $offset);
         if ($pos < 0) { return undef }
 
-        $substr = substr($haystack, 0, $pos + 2);
+        $substr = substr($haystack, 0, $pos + $close_len);
 
         # () = forces list context so $open_count is the match count
         $open_count     = () = $substr =~ /\Q$open_tag\E/g;
@@ -348,7 +352,9 @@ sub get_tokens {
     my $c = quotemeta($self->{close_delim});
 
     # split into text/block tokens; capture keeps the {..} blocks
-    my @tokens = split /($o[^$c]+$c)/, $str;
+    # Tempered dot: a token ends at the first full close delimiter, which
+    # a character class would get wrong for multi-character delimiters.
+    my @tokens = split /($o(?:(?!$c).)+$c)/s, $str;
     @tokens    = grep { defined && length } @tokens;
 
     return @tokens;
@@ -407,7 +413,7 @@ sub _precompute_tags {
     # Precompiled space-guard regex (avoids per-open-delimiter regex compile)
     my $od_qr = quotemeta($o);
     my $cd_qr = quotemeta($c);
-    $self->{_space_guard_re} = qr/\s[$od_qr$cd_qr]\s/;
+    $self->{_space_guard_re} = qr/\s(?:$od_qr|$cd_qr)\s/;
 
     # Precompiled variable regex: {$var} or {$var.dot.path} or {$var|modifiers...}.
     # A variable name is word chars and dots, optionally followed by a
@@ -434,9 +440,9 @@ sub _precompute_tags {
     # Precompiled simple if regex (no else/elseif)
     $self->{_re_if_simple} = qr/\Q$o\Eif (.+?)\Q$c\E(.+)\Q$o\E\/if\Q$c\E/s;
 
-    # Precomputed ord values for fast single-character delimiter checks
-    $self->{_od_ord}      = ord($o);
-    $self->{_cd_ord}      = ord($c);
+    # Precomputed delimiter lengths for fast delimiter checks
+    $self->{_od_len}      = length($o);
+    $self->{_cd_len}      = length($c);
 
     # Precompiled modifier-split regexes (avoids per-modifier-call recompile)
     $self->{_pipe_re}  = qr/\|(?![^"]*"(?:(?:[^"]*"){2})*[^"]*$)(?![^']*'(?:(?:[^']*'){2})*[^']*$)/;
@@ -560,6 +566,8 @@ sub _get_blocks {
 
     my $od          = $self->{open_delim};
     my $cd          = $self->{close_delim};
+    my $od_len      = $self->{_od_len};
+    my $cd_len      = $self->{_cd_len};
     my $tag_if      = $self->{_tag_if};
     my $tag_foreach = $self->{_tag_foreach};
     my $tag_literal = $self->{_tag_literal};
@@ -572,9 +580,11 @@ sub _get_blocks {
     if ($z < 0) { $z = $slen }
 
     for ($i = $z; $i < $slen; $i++) {
-        my $char      = substr($str, $i, 1);
-        my $is_open   = $char eq $od;
-        my $is_closed = $char eq $cd;
+        # $i is the start of a candidate delimiter; substr() past the end
+        # of the string returns a shorter string, which never compares
+        # equal to a non-empty delimiter.
+        my $is_open   = substr($str, $i, $od_len) eq $od;
+        my $is_closed = substr($str, $i, $cd_len) eq $cd;
 
         if (!$is_open && !$is_closed) {
             my $next_open  = index($str, $od, $i);
@@ -600,12 +610,12 @@ sub _get_blocks {
                 $prev_c = ' ';
             }
             my $next_c;
-            if ($i + 1 < $slen) {
-                $next_c = substr($str, $i + 1, 1);
+            if ($i + $od_len < $slen) {
+                $next_c = substr($str, $i + $od_len, 1);
             } else {
                 $next_c = ' ';
             }
-            my $chk = $prev_c . $char . $next_c;
+            my $chk = $prev_c . $od . $next_c;
             if ($chk =~ $self->{_space_guard_re}) { $is_open = 0 }
             if ($next_c eq '*') { $is_comment = 1 }
         }
@@ -614,8 +624,12 @@ sub _get_blocks {
             push @blocks, [substr($str, $start, $i - $start), $i];
             $start = $i;
         } elsif ($is_closed) {
-            my $len   = $i - $start + 1;
-            my $block = substr($str, $start, $len);
+            # $i is the first character of the close delimiter; $close_end
+            # is its last, matching the position convention used for the
+            # single-character case (where the two are the same).
+            my $close_end = $i + $cd_len - 1;
+            my $len       = $close_end - $start + 1;
+            my $block     = substr($str, $start, $len);
 
             my $matched_block;
             if    (index($block, $tag_if) == 0)        { $matched_block = 'if'      }
@@ -628,27 +642,33 @@ sub _get_blocks {
                 my $close_tag_len = length $close_tag;
                 my $first_literal_close;
                 $found_close = 0;
-                foreach my $j (($i + 1) .. (length($str) - 1)) {
-                    if (substr($str, $j, 1) eq $cd) {
-                        # Preserve the first literal close as a fallback when its
-                        # payload contains raw {literal} text without a matching
-                        # nested close.
-                        if ($matched_block eq 'literal' && !defined $first_literal_close) {
-                            my $tag_end = substr($str, $j - $close_tag_len + 1, $close_tag_len);
-                            if ($tag_end eq $close_tag) {
-                                $first_literal_close = $j;
-                            }
-                        }
+                # Walk successive close delimiters (index() finds each full
+                # delimiter, whatever its length) until opens and closes
+                # balance; $j is the first character of each candidate.
+                my $j = index($str, $cd, $i + 1);
+                while ($j >= 0) {
+                    my $j_end = $j + $cd_len - 1;
 
-                        my $tmp = substr($str, $start, $j - $start + 1);
-                        my $oc  = () = $tmp =~ /\Q${od}${matched_block}\E/g;
-                        my $cc  = () = $tmp =~ /\Q${close_tag}\E/g;
-                        if ($oc == $cc) {
-                            $block = $tmp;
-                            $found_close = 1;
-                            last;
+                    # Preserve the first literal close as a fallback when its
+                    # payload contains raw {literal} text without a matching
+                    # nested close.
+                    if ($matched_block eq 'literal' && !defined $first_literal_close) {
+                        my $tag_end = substr($str, $j_end - $close_tag_len + 1, $close_tag_len);
+                        if ($tag_end eq $close_tag) {
+                            $first_literal_close = $j_end;
                         }
                     }
+
+                    my $tmp = substr($str, $start, $j_end - $start + 1);
+                    my $oc  = () = $tmp =~ /\Q${od}${matched_block}\E/g;
+                    my $cc  = () = $tmp =~ /\Q${close_tag}\E/g;
+                    if ($oc == $cc) {
+                        $block = $tmp;
+                        $found_close = 1;
+                        last;
+                    }
+
+                    $j = index($str, $cd, $j + 1);
                 }
                 if (!$found_close) {
                     # A literal payload may itself begin with {literal} without a
@@ -667,15 +687,16 @@ sub _get_blocks {
             # is a syntax error #50981, since a tag must hug its delimiters
             # (e.g. "{ $foo}", "{$foo }", "{ $foo }"). Only genuine template
             # tags are subject to this rule. A block whose inner content
-            # contains '{', '}' or ';' is literal text (e.g. a JS snippet
-            # "function(foo) { $i = 10; }") and is left alone. Comment
-            # blocks ({* ... *}) are exempt too.
-            if (length($block) >= 3
+            # contains either delimiter or ';' is literal text (e.g. a JS
+            # snippet "function(foo) { $i = 10; }" under the default
+            # delimiters) and is left alone. Comment blocks ({* ... *})
+            # are exempt too.
+            if (length($block) >= $od_len + $cd_len + 1
                 && index($block, $self->{_tag_comment_open}) != 0) {
-                my $inner = substr($block, 1, length($block) - 2);
-                if ($inner !~ /[{};]/) {
-                    my $inner_first = substr($block, 1, 1);
-                    my $inner_last  = substr($block, length($block) - 2, 1);
+                my $inner = substr($block, $od_len, length($block) - $od_len - $cd_len);
+                if (index($inner, $od) < 0 && index($inner, $cd) < 0 && index($inner, ';') < 0) {
+                    my $inner_first = substr($block, $od_len, 1);
+                    my $inner_last  = substr($block, length($block) - $cd_len - 1, 1);
                     my $lead_ws = ($inner_first =~ /\s/);
                     my $tail_ws = ($inner_last  =~ /\s/);
                     if ($lead_ws || $tail_ws) {
@@ -717,7 +738,7 @@ sub _get_blocks {
             }
 
             if (length($block)) {
-                push @blocks, [$block, $i]
+                push @blocks, [$block, $close_end]
             }
 
             $start += $orig_block_len;
@@ -764,7 +785,7 @@ sub _get_blocks {
             my $should_strip = 1;
             if (index($prev, $tag_foreach) == 0) {
                 $should_strip = 0;
-                if ($prev =~ /^\Q$tag_foreach\E.+?\}(.*)\Q$tag_foreach_close\E$/s) {
+                if ($prev =~ /^\Q$tag_foreach\E.+?\Q$cd\E(.*)\Q$tag_foreach_close\E$/s) {
                     $should_strip = (substr($1, -1) eq "\n") ? 1 : 0;
                 }
             } elsif (index($prev, $tag_if) == 0) {
@@ -782,7 +803,7 @@ sub _get_blocks {
     # type: -1=empty 0=text 1=simple_var 2=mod_var 3=if 4=foreach
     #        5=include 6=literal 7=expr 9=unknown (_process_block fallback)
     my $var_tag      = "${od}\$";
-    my $od_ord       = $self->{_od_ord};
+    my $var_tag_len  = $od_len + 1;
     my $tag_if_close = $self->{_tag_if_close};
     my $tag_include  = $self->{_tag_include};
     my $re_var_full  = $self->{_re_var_full};
@@ -791,9 +812,9 @@ sub _get_blocks {
     my $re_expr      = $self->{_re_expr};
     foreach my $b (@blocks) {
         my $bs = $b->[0];
-        if (!length $bs)         { $b->[2] = -1; next }
-        if (ord($bs) != $od_ord) { $b->[2] = 0;  next }
-        if (substr($bs, 0, 2) eq $var_tag && $bs =~ $re_var_full) {
+        if (!length $bs)                          { $b->[2] = -1; next }
+        if (substr($bs, 0, $od_len) ne $od)       { $b->[2] = 0;  next }
+        if (substr($bs, 0, $var_tag_len) eq $var_tag && $bs =~ $re_var_full) {
             my $inner = $1;
             if (index($inner, '|') < 0) {
                 $b->[2] = 1;
@@ -912,7 +933,8 @@ sub _process_block {
 
     $self->{char_pos} = $char_pos;
 
-    if (ord(substr($str, -1)) != $self->{_cd_ord}) {
+    if (length($str) < $self->{_cd_len}
+        || substr($str, -$self->{_cd_len}) ne $self->{close_delim}) {
         my $tag_start = $self->{char_pos} - length($str);
         my ($line, $col, $file) = $self->_get_char_location($tag_start, $self->{tpl_file});
         $self->_error_out("Unclosed tag `$str` in `$file` on line #$line", 45821);
@@ -2485,12 +2507,16 @@ Process a template string directly without a file.
 
 =item B<set_delimiters>
 
-Change the template delimiters from the default C<{> and C<}> to a custom
-open and close character.  Both arguments are required and must be exactly
-one character each.  The two characters must be different.
+Change the template delimiters from the default C<{> and C<}> to custom
+open and close strings.  Both arguments are required, must be non-empty,
+must be the same length, must contain no whitespace, and must be different
+from each other.  Delimiters may be longer than one character:
 
     $s->set_delimiters('<', '>');
     print $s->parse_string('Hello <$name>');
+
+    $s->set_delimiters('{%', '%}');
+    print $s->parse_string('Hello {%$name%}');
 
 This is useful when template content contains curly braces (e.g., inline
 CSS, JavaScript, or JSON) that would otherwise conflict with the default
@@ -2558,11 +2584,19 @@ C<SLUZ_INLINE> automatically when called with no arguments:
 =head2 Alternate Delimiters
 
 By default the template engine uses C<{> and C<}> as delimiters.  You can
-change them to any single open and close character using C<set_delimiters>:
+change them to any open and close strings of equal length (with no
+whitespace) using C<set_delimiters>:
 
     $s->set_delimiters('<', '>');
 
     print $s->parse_string('Hello <$name>');
+
+Multi-character delimiters work too, which leaves C<{> and C<}> free for
+use in the template text itself:
+
+    $s->set_delimiters('{%', '%}');
+
+    print $s->parse_string('Hello {%$name%}');
 
 All template syntax works the same way with alternate delimiters:
 

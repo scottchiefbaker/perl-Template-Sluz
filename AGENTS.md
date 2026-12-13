@@ -26,7 +26,7 @@ Run one test file: `make test TEST_FILES=t/10-delimiters.t`
 - `fetch(file, [parent])` — main entry; aliased as `parse()` and `display()` (the latter prints). Defaults to inline template (`SLUZ_INLINE`) if no args
 - `parse_string(string)` — parse a string directly (no file); primary test entrypoint
 - Tokenizer: `_get_blocks` (line 516, list-returning, tested directly by `t/07-get_blocks.t`) is wrapped by cached `_get_blocks_ref` — parse path uses the cached version, so edits to `_get_blocks` results need cache-awareness (`_blocks_cache`)
-- `set_delimiters($open, $close)` — switch delimiters off the default `{` `}` (one char each, must differ); affects later calls
+- `set_delimiters($open, $close)` — switch delimiters off the default `{` `}` (non-empty, equal length, no whitespace, must differ; multi-char like `'{%'`/`'%}'` allowed); affects later calls
 - `parent_tpl(path)` / passing `child_file, parent_file` to `fetch()` — template inheritance; parent reads the child via `{$__CHILD_TPL}`
 - `auto_escape => 1` on `new()` HTML-escapes all `{$var}`; use `|noescape` to emit raw, `|escape` explicitly (wins over auto to avoid double-escaping)
 - Modifiers resolve: `main::` → `Template::Sluz` built-ins → `CORE::`; the template var is passed as first arg
