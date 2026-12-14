@@ -429,11 +429,6 @@ sub _precompute_tags {
     # Precompiled expression catch-all regex
     $self->{_re_expr} = qr/^\Q$o\E(.+)\Q$c\E$/s;
 
-    # Precompiled comparison against a dotted path, e.g.
-    # $__S->{sluz_pfx_user}->{role} eq "admin"
-    my $pfx_qr = quotemeta($self->{var_prefix});
-    $self->{_re_cmp_dotted} = qr/^\$__S->\{${pfx_qr}_(\w+)\}->\{(\w+)\}\s*(==|!=|eq|ne|>=|<=|>|<)\s*(?:"([^"]*)"|'([^']*)'|(-?\d+(?:\.\d+)?))$/;
-
     # Key prefix used to look a variable up in the __S hash
     $self->{_prefix} = $self->{var_prefix} . '_';
 
@@ -1168,42 +1163,23 @@ sub _if_block {
         my $res;
 
         if ($kind == 2) {
-            # Comparison against a literal: [2, $key, $opc, $right, $numeric]
-            # Inlined (not _cmp_apply) — this is a hot path.
-            my ($key, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4];
-            no warnings;
-            my $left = $tv->{$key};
-            if ($numeric) {
-                if    ($opc == 2) { $res = $left == $right }
-                elsif ($opc == 3) { $res = $left != $right }
-                elsif ($opc == 4) { $res = $left >  $right }
-                elsif ($opc == 5) { $res = $left <  $right }
-                elsif ($opc == 6) { $res = $left >= $right }
-                else              { $res = $left <= $right }
+            # Comparison against a literal: [2, $key, $sub, $opc, $right,
+            # $numeric, $conv]. Inlined (not _cmp_apply) — hot path.
+            my ($key, $sub, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4, 5];
+            my $left;
+            my $have_left = 1;
+            if (defined $sub) {
+                my $h = $self->{__S}{$self->{_prefix} . $key};
+                if (ref $h eq 'HASH') {
+                    $left = $h->{$sub};
+                } else {
+                    $have_left = 0;
+                }
             } else {
-                if ($opc == 0) { $res = $left eq $right }
-                else           { $res = $left ne $right }
+                $left = $tv->{$key};
             }
-        } elsif ($kind == 1) {
-            # Variable reference: [1, $neg, $key, $converted]
-            my ($neg, $key) = @{$shape}[1, 2];
-            my $v = $tv->{$key};
-            if (defined $v) {
-                $res = $neg ? !$v : $v;
-            } elsif (exists $tv->{$key}) {
-                $res = $neg ? 1 : undef;
-            } else {
-                $res = $self->_peval_or_error($shape->[3], $rule->[0]);
-            }
-        } elsif ($kind == 3) {
-            $res = $shape->[1];
-        } elsif ($kind == 4) {
-            # Dotted comparison: [4, $root, $sub, $opc, $right, $numeric, $conv]
-            my ($root, $sub, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4, 5];
-            my $h = $self->{__S}{$self->{_prefix} . $root};
-            if (ref $h eq 'HASH') {
+            if ($have_left) {
                 no warnings;
-                my $left = $h->{$sub};
                 if ($numeric) {
                     if    ($opc == 2) { $res = $left == $right }
                     elsif ($opc == 3) { $res = $left != $right }
@@ -1218,6 +1194,19 @@ sub _if_block {
             } else {
                 $res = $self->_peval_or_error($shape->[6], $rule->[0]);
             }
+        } elsif ($kind == 1) {
+            # Variable reference: [1, $neg, $key, $converted]
+            my ($neg, $key) = @{$shape}[1, 2];
+            my $v = $tv->{$key};
+            if (defined $v) {
+                $res = $neg ? !$v : $v;
+            } elsif (exists $tv->{$key}) {
+                $res = $neg ? 1 : undef;
+            } else {
+                $res = $self->_peval_or_error($shape->[3], $rule->[0]);
+            }
+        } elsif ($kind == 3) {
+            $res = $shape->[1];
         } else {
             $res = $self->_peval_or_error($shape->[1], $rule->[0]);
         }
@@ -1715,10 +1704,20 @@ sub _gen_if_inline {
         my $tmp = '$cv' . $plan->{gen_seq}++;
 
         if ($kind == 2) {
-            # [2, $key, $opc, $right, $numeric] — compare against tpl_vars
-            my ($key, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4];
-            $cond = $self->_gen_cmp('$tv->{' . _perl_quote($key) . '}',
-                                    $opc, $right, $numeric);
+            # [2, $key, $sub, $opc, $right, $numeric, $conv] — a literal
+            # comparison. Plain variables compare against tpl_vars; a
+            # dotted path compares against the __S hash, guarded so the
+            # regular handler takes over for non-HASH roots.
+            my ($key, $sub, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4, 5];
+            if (defined $sub) {
+                $pre   = "my $tmp = \$ks->{" . _perl_quote($self->{_prefix} . $key) . "};\n";
+                $guard = "ref $tmp eq 'HASH'";
+                $cond  = $self->_gen_cmp($tmp . '->{' . _perl_quote($sub) . '}',
+                                         $opc, $right, $numeric);
+            } else {
+                $cond = $self->_gen_cmp('$tv->{' . _perl_quote($key) . '}',
+                                        $opc, $right, $numeric);
+            }
 
         } elsif ($kind == 3) {
             # Constant condition
@@ -1732,15 +1731,6 @@ sub _gen_if_inline {
             $pre   = "my $tmp = \$tv->{" . _perl_quote($key) . "};\n";
             $guard = 'exists $tv->{' . _perl_quote($key) . '}';
             $cond  = $neg ? "!$tmp" : $tmp;
-
-        } elsif ($kind == 4) {
-            # [4, $root, $sub, $opc, $right, $numeric, $converted] — a
-            # comparison against a dotted path held in the __S hash.
-            my ($root, $sub, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4, 5];
-            $pre   = "my $tmp = \$ks->{" . _perl_quote($self->{_prefix} . $root) . "};\n";
-            $guard = "ref $tmp eq 'HASH'";
-            $cond  = $self->_gen_cmp($tmp . '->{' . _perl_quote($sub) . '}',
-                                     $opc, $right, $numeric);
 
         } else {
             # Needs eval() — cannot be inlined.
@@ -2036,7 +2026,8 @@ sub _dot_to_bracket_cb {
 }
 
 # Classify a converted expression string into a shape tuple:
-#   [3, literal] | [1, $neg, $key, $conv] | [2, $key, $opc, $right, $numeric]
+#   [3, literal] | [1, $neg, $key, $conv]
+#   | [2, $key, $sub_or_undef, $opc, $right, $numeric, $conv]
 #   | [0, $conv] (needs eval)
 # Shapes are cached per converted string; values are always looked up
 # live from tpl_vars by _eval_shape/_peval, so only the classification
@@ -2054,15 +2045,16 @@ sub _classify {
     } elsif (!length $conv) {
         $shape = [0, $conv];
 
-    # Fast path for the common loop condition {$item eq "value"}. The
+    # Fast path for a comparison against a literal, {$item eq "value"}
+    # or {$user.role eq "admin"} (the optional ->{sub} segment). The
     # expression shape is stable across iterations; only the variable value
     # changes, so avoid invoking Perl eval for every item.
-    } elsif ($conv =~ /^\$__S->\{sluz_pfx_(\w+)\}\s*(==|!=|eq|ne|>=|<=|>|<)\s*(?:"([^"]*)"|'([^']*)'|(-?\d+(?:\.\d+)?))$/) {
-        my ($key, $op, $dquote, $squote, $number) = ($1, $2, $3, $4, $5);
+    } elsif ($conv =~ /^\$__S->\{sluz_pfx_(\w+)\}(?:->\{(\w+)\})?\s*(==|!=|eq|ne|>=|<=|>|<)\s*(?:"([^"]*)"|'([^']*)'|(-?\d+(?:\.\d+)?))$/) {
+        my ($key, $sub, $op, $dquote, $squote, $number) = ($1, $2, $3, $4, $5, $6);
         my $literal = defined $number ? $number
             : (defined $dquote ? $dquote : $squote);
         my $numeric = ($op ne 'eq' && $op ne 'ne');
-        $shape = [2, $key, $OP_CODE{$op}, $literal, $numeric];
+        $shape = [2, $key, $sub, $OP_CODE{$op}, $literal, $numeric, $conv];
     } else {
         my $first = ord($conv);
         my $last  = ord(substr($conv, -1));
@@ -2117,8 +2109,7 @@ sub _check_mod_params {
 # Classify a raw expression into a cached shape tuple so hot paths can
 # resolve it without calling _peval. Classification is pure (regex +
 # tpl_vars lookups only), so it is safe to run at cache-build time.
-# Returns: [3, literal] | [1, $neg, $key, converted] | [2, $key, $opc, $right, $numeric]
-#          [4, $root, $sub, $opc, $right, $numeric, converted] | [0, converted]
+# Returns the shapes documented on _classify.
 # The var shape keeps the converted string because a missing key must
 # fall back to _peval (e.g. !$missing_var is true via eval, not undef).
 sub _shape_of {
@@ -2126,18 +2117,6 @@ sub _shape_of {
     my $raw  = shift // '';
 
     my $conv = (index($raw, '$') < 0) ? $raw : $self->_convert_vars($raw);
-
-    # A comparison against a dotted path ($x.key eq "value") is common
-    # inside loops.  Recognise it here so the condition can be evaluated
-    # with a plain hash lookup instead of a compiled eval sub.
-    if ($conv =~ $self->{_re_cmp_dotted}) {
-        my ($root, $sub, $op, $dquote, $squote, $number) = ($1, $2, $3, $4, $5, $6);
-        my $literal = defined $number ? $number
-            : (defined $dquote ? $dquote : $squote);
-        my $numeric = ($op ne 'eq' && $op ne 'ne');
-
-        return [4, $root, $sub, $OP_CODE{$op}, $literal, $numeric, $conv];
-    }
 
     return $self->_classify($conv);
 }
@@ -2164,22 +2143,23 @@ sub _eval_shape {
     }
 
     if ($kind == 2) {
-        my ($key, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4];
-        return $self->_cmp_apply($opc, $tv->{$key}, $right, $numeric);
-    }
-
-    if ($kind == 3) {
-        return $shape->[1];
-    }
-
-    if ($kind == 4) {
-        my ($root, $sub, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4, 5];
-        my $h = $self->{__S}{$self->{_prefix} . $root};
+        # Comparison against a literal: [2, $key, $sub, $opc, $right,
+        # $numeric, $conv]. $sub is undef for a plain variable, or the
+        # hash key for a dotted path held in __S.
+        my ($key, $sub, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4, 5];
+        if (!defined $sub) {
+            return $self->_cmp_apply($opc, $tv->{$key}, $right, $numeric);
+        }
+        my $h = $self->{__S}{$self->{_prefix} . $key};
         if (ref $h eq 'HASH') {
             return $self->_cmp_apply($opc, $h->{$sub}, $right, $numeric);
         }
         my ($ret) = $self->_peval($shape->[6]);
         return $ret;
+    }
+
+    if ($kind == 3) {
+        return $shape->[1];
     }
 
     my ($ret) = $self->_peval($shape->[1]);
@@ -2225,8 +2205,16 @@ sub _peval {
     if ($kind == 3) {
         return ($shape->[1], 0);
     } elsif ($kind == 2) {
-        my ($key, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4];
-        return ($self->_cmp_apply($opc, $self->{tpl_vars}{$key}, $right, $numeric), 0);
+        my ($key, $sub, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4, 5];
+        if (!defined $sub) {
+            return ($self->_cmp_apply($opc, $self->{tpl_vars}{$key}, $right, $numeric), 0);
+        }
+        my $h = $self->{__S}{$self->{_prefix} . $key};
+        if (ref $h eq 'HASH') {
+            return ($self->_cmp_apply($opc, $h->{$sub}, $right, $numeric), 0);
+        }
+        # Non-HASH dotted root: fall through to eval below, which
+        # preserves the historical error for that case.
     } elsif ($kind == 1) {
         my ($neg, $key) = @{$shape}[1, 2];
         if (exists $self->{tpl_vars}{$key}) {
