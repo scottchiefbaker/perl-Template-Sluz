@@ -124,6 +124,23 @@ is($sluz->parse_string('{return_false()}'), '0', 'Function #2 - Return false');
 eval { $sluz->parse_string('{return_null()}') };
 like($@, qr/18933/, 'Function #3 - Return null');
 
+# Built-in count() as an expression: repeated renders on one instance
+# resolve through the cached Template::Sluz-package sub.
+is($sluz->parse_string('{count($array)}'), '3', 'Function #4 - Built-in count expression');
+is($sluz->parse_string('{count($array)}'), '3', 'Function #5 - Built-in count expression repeated');
+sluz_test($sluz, '{foreach $array as $x}{count($array)}{/foreach}', '333', 'Function #6 - Built-in count per foreach item');
+
+# A user function defined after a failed render is picked up on the
+# next render (failed evaluations are not cached).
+{
+    my $late = setup_sluz();
+    eval { $late->parse_string('{late_defined_func($first)}') };
+    like($@, qr/18933/, 'Function #7 - Undefined function before definition');
+    no strict 'refs';
+    *{'main::late_defined_func'} = sub { "late:$_[0]" };
+    is($late->parse_string('{late_defined_func($first)}'), 'late:Scott', 'Function #8 - Function defined between renders');
+}
+
 # -------------------------------------------------------------------
 # Error blocks
 # -------------------------------------------------------------------

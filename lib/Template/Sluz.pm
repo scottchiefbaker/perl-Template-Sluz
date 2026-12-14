@@ -2197,21 +2197,22 @@ sub _peval {
     }
 
     # Fast path: literals, plain variable references and comparisons
-    # against a literal resolve without eval. A missing variable (or an
-    # existing-but-undef unnegated one) falls through to eval below,
-    # preserving the historical semantics (e.g. !$missing_var is true).
+    # against a literal resolve without eval, via _eval_shape. The
+    # guards mirror _eval_shape's own fallback conditions exactly: a
+    # missing variable (or an existing-but-undef unnegated one) and a
+    # non-HASH dotted root fall through to eval below, preserving the
+    # historical semantics (e.g. !$missing_var is true).
     my $shape = $self->_classify($str);
     my $kind  = $shape->[0];
     if ($kind == 3) {
-        return ($shape->[1], 0);
+        return ($self->_eval_shape($shape), 0);
     } elsif ($kind == 2) {
-        my ($key, $sub, $opc, $right, $numeric) = @{$shape}[1, 2, 3, 4, 5];
-        if (!defined $sub) {
-            return ($self->_cmp_apply($opc, $self->{tpl_vars}{$key}, $right, $numeric), 0);
+        if (!defined $shape->[2]) {
+            return ($self->_eval_shape($shape), 0);
         }
-        my $h = $self->{__S}{$self->{_prefix} . $key};
+        my $h = $self->{__S}{$self->{_prefix} . $shape->[1]};
         if (ref $h eq 'HASH') {
-            return ($self->_cmp_apply($opc, $h->{$sub}, $right, $numeric), 0);
+            return ($self->_eval_shape($shape), 0);
         }
         # Non-HASH dotted root: fall through to eval below, which
         # preserves the historical error for that case.
@@ -2219,10 +2220,8 @@ sub _peval {
         my ($neg, $key) = @{$shape}[1, 2];
         if (exists $self->{tpl_vars}{$key}) {
             my $v = $self->{tpl_vars}{$key};
-            if (defined $v) {
-                return ($neg ? !$v : $v, 0);
-            } elsif ($neg) {
-                return (1, 0);
+            if (defined $v || $neg) {
+                return ($self->_eval_shape($shape), 0);
             }
         }
     }
@@ -2236,46 +2235,31 @@ sub _peval {
     # overhead (the biggest per-call cost in loops); no warnings in the
     # compiled sub suppresses uninitialized-value warnings.
     my $entry = $self->{_sub_cache}{$str};
-    if (!$entry || !defined $entry->[0]) {
-        # Compile in main:: first (where user functions live), then Template::Sluz
-        my $built = eval "package main; no warnings; sub { my \$__S = \$_[0]; return ($str); }";
-        if ($@) {
-            $built = eval "no warnings; sub { my \$__S = \$_[0]; return ($str); }";
-        }
-        $entry = [$built, 0];
-        $self->{_sub_cache}{$str} = $entry;
+    if ($entry && $entry->[1]) {
+        return ($entry->[0]->($__S), 0);
     }
 
-    my ($sub, $verified) = @$entry;
-    if ($verified) {
-        return ($sub->($__S), 0);
+    # Build and try a sub in main:: first (where user functions live),
+    # then in Template::Sluz (built-ins such as count()); a build or
+    # runtime failure in one package falls through to the next. Only a
+    # sub that has just succeeded is cached (verified), so expressions
+    # that fail everywhere are retried - and can pick up a user
+    # function defined between renders - on the next call.
+    foreach my $pkg ('main', 'Template::Sluz') {
+        my $built = eval "package $pkg; no warnings; sub { my \$__S = \$_[0]; return ($str); }";
+        next if $@ || !$built;
+
+        my $ret = do {
+            local $SIG{__WARN__} = sub {};
+            eval { $built->($__S) };
+        };
+        next if $@;
+
+        $self->{_sub_cache}{$str} = [$built, 1];
+        return ($ret, 0);
     }
 
-    my $ret;
-    if ($sub) {
-        local $SIG{__WARN__} = sub {};
-        $ret = eval { $sub->($__S) };
-        unless ($@) {
-            $entry->[1] = 1;
-            return ($ret, 0);
-        }
-        # Compiled sub failed (e.g. function not in main::) — evict and fall through
-        delete $self->{_sub_cache}{$str};
-    }
-
-    {
-        local $SIG{__WARN__} = sub {};
-        $ret = eval "no warnings; return ($str);";
-        if ($@) {
-            $ret = eval "package main; no warnings; return ($str);";
-        }
-    }
-
-    if ($@) {
-        return (undef, -1);
-    }
-
-    return ($ret, 0);
+    return (undef, -1);
 }
 
 # -------------------------------------------------------------------

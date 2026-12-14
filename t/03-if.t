@@ -26,6 +26,7 @@ sluz_test($sluz, '{if $number == 15 && $debug}YES{/if}'                         
 sluz_test($sluz, '{if !$verbose}QUIET{/if}'                                              , 'QUIET'   , 'If #12 - Negated comparison');
 sluz_test($sluz, '{if ($zero || $number > 10)}YES{/if}'                                  , 'YES'     , 'If #13 - Parens');
 sluz_test($sluz, '{if count($array) > 2}YES{/if}'                                        , 'YES'     , 'If #14 - PHP function conditional');
+is($sluz->parse_string('{if count($array) > 2}YES{/if}'), 'YES', 'If #14b - PHP function conditional repeated');
 sluz_test($sluz, '{if $debug}{$key}{$last}{/if}'                                         , 'valBaker', 'If #15 - Two block payload');
 sluz_test($sluz, '{if $debug}ONE{else}TWO{/if}'                                          , 'ONE'     , 'If #16 - Else not needed');
 sluz_test($sluz, '{if $zero}1{elseif $debug}2{else}3{/if}'                               , '2'       , 'If #17 - Elseif');
@@ -84,5 +85,7 @@ sluz_test($sluz, "{if \$debug}\nYES\n{\/if}\nThree: end\n"             , "YES\nT
 sluz_test($sluz, "{if \$zero}\nYES\n{else}\nNO\n{\/if}\nThree: end\n"  , "NO\nThree: end\n"              , 'If #60 - Block style if/else swallows the trailing newline');
 sluz_test($sluz, "{if \$debug}{\/if}\nThree: end\n"                    , "Three: end\n"                  , 'If #61 - Empty if payload swallows the trailing newline');
 sluz_test($sluz, "Two  : {if \$debug}YES{\/if}"                        , "Two  : YES"                    , 'If #62 - Inline if at end of template');
+sluz_test($sluz, '{if $number === 15}YES{else}NO{/if}'                 , 'YES'     , 'If #63 - Triple-equal comparison (true)');
+sluz_test($sluz, '{if $number === 14}YES{else}NO{/if}'                 , 'NO'      , 'If #64 - Triple-equal comparison (false)');
 
 done_testing();
