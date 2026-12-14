@@ -122,7 +122,8 @@ foreach my $tpl (@templates) {
 
 # -------------------------------------------------------------------
 # The compiled renderer must not leak warnings that the interpreter
-# suppresses (numeric comparisons of non-numeric values).
+# suppresses (numeric comparisons of non-numeric values, and string
+# comparisons against undef/missing values).
 # -------------------------------------------------------------------
 {
     my $s = setup_sluz();
@@ -139,6 +140,9 @@ foreach my $tpl (@templates) {
     $s->parse_string('{foreach $array as $x}{if $x == 5}five{/if}{/foreach}');
     $s->parse_string('{foreach $members as $m}{if $m.first == "Scott"}S{/if}{/foreach}');
     $s->parse_string('{foreach $members as $m}{if $m.last eq "Baker"}B{/if}{/foreach}');
+    $s->parse_string('{foreach $array as $x}{if $null eq "v"}Y{else}{$x}{/if}{/foreach}');
+    $s->parse_string('{foreach $members as $m}{if $m.missing eq "v"}Y{else}N{/if}{/foreach}');
+    $s->parse_string('{foreach $array as $x}{if $nope.key eq "v"}Y{else}{$x}{/if}{/foreach}');
 
     is(scalar @warnings, 0, 'Compiled renderer emits no warnings')
         or diag("warnings: @warnings");

@@ -1538,7 +1538,7 @@ sub _compile_foreach {
     my $book = $self->_compile_foreach_bookkeeping($plan);
 
     my $code = "sub {\n";
-    $code .= "no warnings 'numeric';\n";
+    $code .= "no warnings;\n";
     $code .= "my (\$self, \$tv, \$ks, \$src, \$pl) = \@_;\n";
     $code .= "my \$ret = '';\n";
     $code .= "my \$ae = \$self->{auto_escape};\n";
