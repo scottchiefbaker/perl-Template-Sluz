@@ -14,8 +14,6 @@ require "$FindBin::Bin/test_setup.pl";
 # used when compilation is unavailable.
 # -------------------------------------------------------------------
 
-my $sluz = setup_sluz();
-
 # Force the interpreter path for the reference output
 my $orig = \&Template::Sluz::_compile_foreach;
 {
@@ -62,11 +60,17 @@ my @templates = (
     'BEFORE{foreach $empty as $x}{$x}{/foreach}AFTER',
     '{foreach $array as $x}{* comment *}{$x}{/foreach}',
     '{foreach $array as $x}{literal}{$x}{/literal}{/foreach}',
+    '{foreach $array as $x}{include file=\'tpls/extra.stpl\'}{$x|uc} {/foreach}',
+    '{foreach $array as $x}{$__FOREACH_INDEX}:{$x} {/foreach}{if $__FOREACH_INDEX}LEAK{else}clean{/if}',
+    '{foreach $colors as $k => $v}{$k}={$v} {/foreach}{$k}:{$v}',
+    '{foreach $members as $m}{$m.first} {/foreach}{$m}',
 );
 
 foreach my $tpl (@templates) {
-    my $want = interpret($sluz, $tpl);
-    my $got  = compiled($sluz, $tpl);
+    # Fresh instance per mode: sharing one instance would reuse the
+    # cached interpreter plan for the "compiled" render.
+    my $want = interpret(setup_sluz(), $tpl);
+    my $got  = compiled(setup_sluz(), $tpl);
     is($got, $want, "Compiled renderer matches interpreter: $tpl");
 }
 

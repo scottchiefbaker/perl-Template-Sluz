@@ -1378,7 +1378,7 @@ sub _foreach_block {
     if ($plan->{sub}) {
         $ret = $plan->{sub}->($self, $tv, $ks, $src, $plan);
     } else {
-        $ret = $self->_foreach_render($plan, $src, $tv, $ks);
+        $ret = $self->_foreach_render($plan, $src);
     }
 
     # Restore only the keys we modified
@@ -1505,6 +1505,27 @@ sub _foreach_plan {
     # if the generated source fails to compile, in which case the
     # interpreter in _foreach_render() is used instead.
     $plan->{sub} = $self->_compile_foreach($plan);
+
+    if (!$plan->{sub}) {
+        # The interpreter delegates each item to _process_blocks(), which
+        # reads loop variables from tpl_vars/__S, so the skip-write
+        # optimizations above do not apply to it: always publish them,
+        # and save/restore every key it writes so nothing leaks past
+        # the loop.
+        $plan->{need_eval} = 1;
+        $plan->{write_key} = 1;
+        $plan->{write_val} = defined $oval ? 1 : 0;
+        $plan->{tpl_keys}  = [$okey,
+                              (defined $oval ? $oval : ()),
+                              ($need_first ? '__FOREACH_FIRST' : ()),
+                              ($need_last  ? '__FOREACH_LAST'  : ()),
+                              ($need_index ? '__FOREACH_INDEX' : ())];
+        $plan->{ks_keys}   = [$plan->{okey_ks},
+                              (defined $plan->{oval_ks} ? $plan->{oval_ks} : ()),
+                              ($need_first ? $plan->{first_ks} : ()),
+                              ($need_last  ? $plan->{last_ks}  : ()),
+                              ($need_index ? $plan->{index_ks} : ())];
+    }
 
     $self->{_foreach_plans}{$ckey}{$raw} = $plan;
     return $plan;
@@ -1827,109 +1848,60 @@ sub _compile_foreach_bookkeeping {
 }
 
 # Interpreter fallback used when the compiled renderer could not be
-# built.  Semantically identical to the compiled path.
+# built.  Loop variables are always published to tpl_vars/__S (see
+# _foreach_plan) and each item is rendered by _process_blocks(), so
+# there is no second dispatch to keep in step with the compiled path.
 sub _foreach_render {
     my $self = shift;
     my $plan = shift;
     my $src  = shift;
-    my $tv   = shift;
-    my $ks   = shift;
 
-    my $blocks      = $plan->{blocks};
-    my $okey        = $plan->{okey};
-    my $oval        = $plan->{oval};
-    my $auto_escape = $self->{auto_escape};
-    my $ret         = '';
+    my $blocks = $plan->{blocks};
+    my $okey   = $plan->{okey};
+    my $oval   = $plan->{oval};
+    my $ret    = '';
 
-    my @items;
-
-    if (ref $src eq 'HASH') {
-        my @keys = sort keys %$src;
-        for my $i (0 .. $#keys) {
-            my $k = $keys[$i];
-            push @items, [ (defined $oval ? $k : $src->{$k}),
-                           (defined $oval ? $src->{$k} : undef) ];
-        }
-    } else {
-        for my $i (0 .. $#$src) {
-            push @items, [ (defined $oval ? $i : $src->[$i]),
-                           (defined $oval ? $src->[$i] : undef) ];
-        }
-    }
-
-    my $last = $#items;
+    my $is_hash = (ref $src eq 'HASH');
+    my @keys    = $is_hash ? sort keys %$src : ();
+    my $last    = $is_hash ? $#keys : $#$src;
 
     for my $i (0 .. $last) {
-        my ($v_key, $v_val) = @{$items[$i]};
+        my ($v_key, $v_val);
+
+        if ($is_hash) {
+            $v_key = defined $oval ? $keys[$i]          : $src->{$keys[$i]};
+            $v_val = defined $oval ? $src->{$keys[$i]}  : undef;
+        } else {
+            $v_key = defined $oval ? $i                 : $src->[$i];
+            $v_val = defined $oval ? $src->[$i]         : undef;
+        }
+
+        # Publish through $self so the values land in the hashes
+        # _process_blocks() reads for this item.
+        my $tv = $self->{tpl_vars};
+        my $ks = $self->{__S};
 
         if ($plan->{need_first}) {
             my $v = ($i == 0) ? 1 : 0;
             $tv->{__FOREACH_FIRST} = $v;
-            $ks->{$plan->{first_ks}} = $v if $plan->{need_eval};
+            $ks->{$plan->{first_ks}} = $v;
         }
         if ($plan->{need_last}) {
             my $v = ($i == $last) ? 1 : 0;
             $tv->{__FOREACH_LAST} = $v;
-            $ks->{$plan->{last_ks}} = $v if $plan->{need_eval};
+            $ks->{$plan->{last_ks}} = $v;
         }
         if ($plan->{need_index}) {
             $tv->{__FOREACH_INDEX} = $i;
-            $ks->{$plan->{index_ks}} = $i if $plan->{need_eval};
+            $ks->{$plan->{index_ks}} = $i;
         }
 
-        $tv->{$okey} = $v_key if $plan->{write_key};
-        $tv->{$oval} = $v_val if $plan->{write_val};
-        $ks->{$plan->{okey_ks}} = $v_key if $plan->{need_eval};
-        $ks->{$plan->{oval_ks}} = $v_val if $plan->{need_eval} && defined $plan->{oval_ks};
+        $tv->{$okey} = $v_key;
+        $tv->{$oval} = $v_val if defined $oval;
+        $ks->{$plan->{okey_ks}} = $v_key;
+        $ks->{$plan->{oval_ks}} = $v_val if defined $plan->{oval_ks};
 
-        foreach my $b (@$blocks) {
-            my $type = $b->[2];
-
-            if ($type == 0) {
-                $ret .= $b->[0];
-            } elsif ($type == 1) {
-                my $val;
-                if ($b->[4]) {
-                    $val = $self->array_dive($b->[3], $tv);
-                } elsif ($b->[3] eq $okey) {
-                    $val = $v_key;
-                } elsif (defined $oval && $b->[3] eq $oval) {
-                    $val = $v_val;
-                } else {
-                    $val = $tv->{$b->[3]};
-                }
-
-                my $r = ref $val;
-                if ($r eq '') {
-                    $ret .= ($auto_escape ? escape($val) : $val) if defined $val;
-                } elsif ($r eq 'ARRAY') {
-                    $ret .= 'ARRAY';
-                } elsif ($r eq 'HASH') {
-                    $ret .= 'HASH';
-                } else {
-                    $ret .= $val;
-                }
-            } elsif ($type == 3) {
-                $self->{char_pos} = $b->[1];
-                $ret .= $self->_if_block($b->[0]);
-            } elsif ($type == 4) {
-                $self->{char_pos} = $b->[1];
-                $ret .= $self->_foreach_block($b->[3], $b->[4], $b->[5], $b->[6]);
-            } elsif ($type == 2) {
-                $self->{char_pos} = $b->[1];
-                $ret .= $self->_variable_block($b->[3]);
-            } elsif ($type == 6) {
-                $ret .= $b->[3];
-            } elsif ($type == 7) {
-                $self->{char_pos} = $b->[1];
-                $ret .= $self->_expression_block($b->[0], $b->[3]);
-            } elsif ($type == 5) {
-                $self->{char_pos} = $b->[1];
-                $ret .= $self->_include_block($b->[0]);
-            } elsif ($type != -1) {
-                $ret .= $self->_process_block($b->[0], $b->[1]);
-            }
-        }
+        $self->_process_blocks($blocks, \$ret);
     }
 
     return $ret;
@@ -1977,8 +1949,12 @@ sub _include_block {
     my @blocks = $self->_get_blocks($content);
     my $r      = $self->_process_blocks(\@blocks);
 
-    $self->{tpl_vars}      = $save;
-    $self->{__S}           = $save_S;
+    # Restore in place rather than rebinding to the save copies:
+    # callers rendering a loop body may hold references to these
+    # hashes across the include, and a fresh hashref would leave
+    # them publishing subsequent items to stale values.
+    %{$self->{tpl_vars}} = %$save;
+    %{$self->{__S}}      = %$save_S;
     $self->{inc_tpl_file}  = undef;
 
     return $r;
