@@ -64,6 +64,8 @@ my @templates = (
     '{foreach $array as $x}{$__FOREACH_INDEX}:{$x} {/foreach}{if $__FOREACH_INDEX}LEAK{else}clean{/if}',
     '{foreach $colors as $k => $v}{$k}={$v} {/foreach}{$k}:{$v}',
     '{foreach $members as $m}{$m.first} {/foreach}{$m}',
+    '{foreach $arrayd as $r}{$r};{/foreach}',
+    '{foreach $arrayd as $r}{$r|noescape};{/foreach}',
 );
 
 foreach my $tpl (@templates) {
@@ -96,6 +98,40 @@ foreach my $tpl (@templates) {
     is($esc->parse_string('{foreach $list as $l}{$l|noescape}{/foreach}'),
        '<a><b>',
        'noescape modifier wins inside a compiled foreach');
+}
+
+# -------------------------------------------------------------------
+# Other-ref loop elements: stringified, and escaped under
+# auto_escape in the compiled renderer exactly as in the
+# interpreter (the generated code must not emit them raw).
+# -------------------------------------------------------------------
+{
+    package SluzTestOverObj14 {
+        use overload '""' => sub { '<b>&"over</b>' }, fallback => 1;
+    }
+
+    my $over = bless {}, 'SluzTestOverObj14';
+    my $tpl  = '{foreach $overs as $o}{$o}|{/foreach}';
+
+    for my $ae (0, 1) {
+        my $mk = sub {
+            my $s = Template::Sluz->new(auto_escape => $ae);
+            $s->assign(overs => [$over]);
+            return $s;
+        };
+        is(compiled($mk->(), $tpl), interpret($mk->(), $tpl),
+           "Compiled matches interpreter for other-ref elements (auto_escape=$ae)");
+    }
+
+    my $s = Template::Sluz->new(auto_escape => 1);
+    $s->assign(overs => [$over]);
+    {
+        no warnings 'redefine';
+        no strict 'refs';
+        *Template::Sluz::_compile_foreach = $orig;
+    }
+    is($s->parse_string($tpl), '&lt;b&gt;&amp;&quot;over&lt;/b&gt;|',
+       'Compiled renderer escapes other-ref elements under auto_escape');
 }
 
 # -------------------------------------------------------------------

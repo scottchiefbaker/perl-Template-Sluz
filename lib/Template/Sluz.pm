@@ -32,7 +32,7 @@ our $VERSION = 'v0.9.8';
 # body.  It mirrors the interpreter's output rules exactly:
 #   ARRAY ref -> "ARRAY", HASH ref -> "HASH", undef -> "", anything else
 #   -> the value itself (HTML-escaped when auto_escape is on).
-my $VAL_TMPL = q[{ my $v = %s; $ret .= (!ref($v) ? ($ae ? Template::Sluz::escape($v // '') : ($v // '')) : (ref($v) eq 'ARRAY' ? 'ARRAY' : (ref($v) eq 'HASH' ? 'HASH' : $v))); }];
+my $VAL_TMPL = q[{ my $v = %s; $ret .= (!ref($v) ? ($ae ? Template::Sluz::escape($v // '') : ($v // '')) : (ref($v) eq 'ARRAY' ? 'ARRAY' : (ref($v) eq 'HASH' ? 'HASH' : ($ae ? Template::Sluz::escape($v) : $v)))); }];
 
 # Comparison operators are dispatched by integer code in the hot paths
 # so that no string comparison is needed at render time.
@@ -285,6 +285,20 @@ sub escape {
     }
 
     return $str;
+}
+
+# Emission rule for reference values, stated once for the interpreter
+# paths: ARRAY ref -> "ARRAY", HASH ref -> "HASH", any other ref -> the
+# value itself (stringified by the caller's concatenation), HTML-escaped
+# first when $ae is true.  Non-ref values are handled inline by the
+# callers (the hot path); the compiled foreach path inlines the same
+# rule in $VAL_TMPL (calling this sub per ref element measured +25%).
+sub _emit_ref {
+    my ($v, $ae) = @_;
+
+    return 'ARRAY' if ref $v eq 'ARRAY';
+    return 'HASH'  if ref $v eq 'HASH';
+    return $ae ? escape($v) : $v;
 }
 
 # Bypass auto-escaping when auto_escape is on: {$var|noescape} or {$var|raw}
@@ -888,8 +902,7 @@ sub _process_blocks {
         } elsif ($type == 1) {
             my $val = $x->[4] ? $self->array_dive($x->[3], $self->{tpl_vars})
                               : $self->{tpl_vars}{$x->[3]};
-            if (ref $val eq 'ARRAY')   { $$target .= 'ARRAY' }
-            elsif (ref $val eq 'HASH') { $$target .= 'HASH' }
+            if (ref $val)              { $$target .= _emit_ref($val, $self->{auto_escape}) }
             elsif (defined $val)       { $$target .= ($self->{auto_escape} ? escape($val) : $val) }
         } elsif ($type == 2) {
             $self->{char_pos} = $x->[1];
@@ -994,7 +1007,8 @@ sub _variable_block {
     if ($self->{auto_escape} && !$chain->{seen_noescape} && !$chain->{seen_escape}) {
         return escape($pre);
     }
-    return $pre;
+    return _emit_ref($pre, 0) if ref $pre;
+    return $pre // '';
 }
 
 # Parse a "var|mod|mod:args" string into a cached chain:

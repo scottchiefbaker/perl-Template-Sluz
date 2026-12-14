@@ -89,4 +89,37 @@ is($s_on->parse_string('{$bogus_var|default:"<b>"|noescape}'), '<b>'            
 is($s_on->parse_string('{$bogus_var|default:"<b>"|raw}')     , '<b>'                      , 'on: default with raw bypass');
 is($s_on->parse_string('{$bogus_var|default:"a"|uc}')        , 'A'                        , 'on: default chained with uc under auto-escape');
 
+# ---------------------------------------------------------------------------
+# Reference values: ARRAY/HASH collapse to the literal in every mode
+# (the literals contain no HTML specials, so |noescape does not turn
+# them back into stringified addresses); other refs stringify and are
+# escaped under auto_escape in plain and foreach (compiled) output.
+# ---------------------------------------------------------------------------
+package SluzTestOverObj {
+    use overload '""' => sub { '<b>&"over</b>' }, fallback => 1;
+}
+
+my $over = bless {}, 'SluzTestOverObj';
+$_->assign(over => $over) foreach ($s_off, $s_on);
+$s_on->assign(overs => [$over]);
+
+is($s_off->parse_string('{$nums|noescape}')    , 'ARRAY', 'off: array ref via noescape');
+is($s_on->parse_string('{$nums|noescape}')     , 'ARRAY', 'on: array ref via noescape');
+is($s_off->parse_string('{$hashref|noescape}') , 'HASH' , 'off: hash ref via noescape');
+is($s_on->parse_string('{$hashref|raw}')       , 'HASH' , 'on: hash ref via raw');
+
+is($s_on->parse_string('{$over}')              , '&lt;b&gt;&amp;&quot;over&lt;/b&gt;', 'on: other-ref escaped (plain)');
+is($s_on->parse_string('{foreach $overs as $o}{$o}{/foreach}'),
+   '&lt;b&gt;&amp;&quot;over&lt;/b&gt;', 'on: other-ref escaped (compiled foreach)');
+is($s_on->parse_string('{$over|noescape}')     , '<b>&"over</b>', 'on: other-ref raw via noescape');
+is($s_off->parse_string('{$over}')             , '<b>&"over</b>', 'off: other-ref raw (plain)');
+
+{
+    my @warnings;
+    local $SIG{__WARN__} = sub { push @warnings, $_[0] };
+    is($s_off->parse_string('{$name|return_null}'), '', 'off: modifier returning undef renders empty');
+    is(scalar @warnings, 0, 'off: modifier returning undef warns not')
+        or diag("warnings: @warnings");
+}
+
 done_testing();
