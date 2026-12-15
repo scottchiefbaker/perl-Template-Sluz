@@ -195,6 +195,9 @@ like($@, qr/50981/, 'Multi #19b - Whitespace before close delimiter');
     is($multi->parse_string($if_multi), $def->parse_string($if_def), 'Multi #21b - Block-style if matches default');
 }
 
+# Multi #21c - Single-char text next to a multi-char delimiter is plain text
+sluz_test($multi, '1 < 2 { x } {%$name%}', '1 < 2 { x } World', 'Multi #21c - Single-char text is not a delimiter');
+
 # Multi #22 - Switching delimiters back restores default parsing (caches cleared)
 $multi->set_delimiters('{', '}');
 sluz_test($multi, 'Hello {$name}', 'Hello World', 'Multi #22 - Switch back to defaults');
